@@ -3,6 +3,23 @@
 All notable changes to tix are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.5.0] - 2026-12-10
+
+### Added
+- `tix inbox --peek [--since ID] [--json]`: look at your inbox without consuming it. Returns
+  the same set as plain `tix inbox`, but nothing is marked seen and the database is opened
+  read-only, so monitors and pingers can check an inbox safely. Plain `--peek` prints an
+  `N unread` line and the ticket keys; `--json` adds note id, ticket key, author, ticket
+  assignee, whether you were @mentioned, and timestamp, plus `max_note_id`. `--since ID` keeps
+  only notes with an id above ID (it can only narrow the set). `--since` and `--json` are
+  refused without `--peek`.
+
+### Fixed
+- Concurrent read-only commands (e.g. many `tix list` runs at once) no longer fail with
+  `database is locked`: startup only takes the write lock when there is actually something
+  to backfill, and connections now wait up to 30 seconds for a competing writer instead of
+  failing immediately.
+
 ## [0.4.0] - 2026-10-31
 
 Note: the version number jumps from 0.2.14 to 0.4.0. The `v0.3.0` tag already exists from the

@@ -789,7 +789,10 @@ def activity(limit, project, team, status, type_, priority, assignee, model):
 
 @cli.command()
 @click.argument("assignee", required=False, default=None)
-def inbox(assignee):
+@click.option("--peek", is_flag=True, help="look without consuming: same set as plain `tix inbox`, but nothing is marked seen and the DB is opened read-only. Prints a count line plus ticket keys.")
+@click.option("--since", "since", type=int, default=None, metavar="ID", help="with --peek: only NOTES with id > ID (can only narrow the set, never go past your own seen-watermark)")
+@click.option("--json", "as_json", is_flag=True, help="with --peek: machine-readable output (note id, ticket key, author, ticket assignee, mentioned, created_at)")
+def inbox(assignee, peek, since, as_json):
     """What changed on your tickets since you last checked — field updates and notes on
     tickets assigned to you, plus any note anywhere that @mentions you by name (e.g.
     "@ben check this"), all authored by someone else. Reading this marks it seen
@@ -798,11 +801,39 @@ def inbox(assignee):
     ASSIGNEE defaults to $TIX_AGENT if omitted. Other tix commands print a one-line
     nudge to stderr when your inbox is non-empty (set $TIX_AGENT for that to work) -- only on an
     interactive terminal, and only when the count changed or 5 minutes passed. Piped/captured
-    output stays quiet; TIX_INBOX_NUDGE=1 forces it on every command, =0 turns it off."""
+    output stays quiet; TIX_INBOX_NUDGE=1 forces it on every command, =0 turns it off.
+
+    --peek [--since ID] [--json] returns the same set WITHOUT marking anything seen (for
+    pingers/monitors that must not consume an agent's inbox). Plain peek prints
+    "N unread" then the distinct ticket keys; --json prints
+    {"assignee","count","max_note_id","items":[{kind,id,ticket_key,author,ticket_assignee,
+    mentioned,created_at,...}]}. --since ID keeps only notes with id > ID."""
     who = assignee or os.environ.get("TIX_AGENT", "")
     if not who:
         click.echo("no assignee given and $TIX_AGENT is not set — tix inbox <assignee>", err=True)
         raise SystemExit(1)
+    if (since is not None or as_json) and not peek:
+        click.echo("--since and --json only work with --peek", err=True)
+        raise SystemExit(2)
+    if peek:
+        items = tixdb.get_inbox(who, readonly=True, since_note_id=since)
+        if as_json:
+            out = []
+            for it in items:
+                d = {"kind": it["kind"], "id": it["row_id"], "ticket_key": it["ticket_key"],
+                     "author": it["author"], "ticket_assignee": it["ticket_assignee"],
+                     "mentioned": bool(it.get("mentioned")), "created_at": it["ts"]}
+                if it["kind"] == "event":
+                    d.update(field=it["field"], old_value=it["old_value"], new_value=it["new_value"])
+                out.append(d)
+            max_note = max([d["id"] for d in out if d["kind"] == "note"], default=0)
+            click.echo(json.dumps({"assignee": who, "count": len(out), "max_note_id": max_note, "items": out}))
+            return
+        keys = list(dict.fromkeys(it["ticket_key"] for it in items))
+        click.echo(f"{len(items)} unread" + (f" on {len(keys)} ticket(s)" if items else ""))
+        if keys:
+            click.echo(" ".join(keys))
+        return
     items = tixdb.get_inbox(who)
     if not items:
         click.echo("inbox empty")

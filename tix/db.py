@@ -125,8 +125,10 @@ def norm_sha(value, label="sha"):
 
 
 def get_conn():
-    conn = sqlite3.connect(DB_PATH)
+    # TI-115: wait up to 30 s for a competing writer instead of failing fast.
+    conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
@@ -195,6 +197,22 @@ def _derive_key(name, taken):
         if c and c not in taken:
             return c
     raise TixError(f"could not derive a project key for '{name}'")
+
+
+def _backfill_needed(conn):
+    """TI-115: read-only check -- True if _backfill_registries_and_keys would write anything."""
+    for team in DEFAULT_TEAMS:
+        if not conn.execute("SELECT 1 FROM teams WHERE name = ?", (team,)).fetchone():
+            return True
+    q = ("SELECT 1 FROM tickets t WHERE t.project != '' AND NOT EXISTS "
+         "(SELECT 1 FROM projects p WHERE p.name = t.project COLLATE NOCASE) LIMIT 1")
+    if conn.execute(q).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM tickets t WHERE t.team != '' AND NOT EXISTS "
+                    "(SELECT 1 FROM teams x WHERE x.name = t.team) LIMIT 1").fetchone():
+        return True
+    return bool(conn.execute("SELECT 1 FROM tickets WHERE project != '' AND "
+                             "(ticket_key IS NULL OR ticket_key = '') LIMIT 1").fetchone())
 
 
 def _backfill_registries_and_keys(conn):
@@ -276,8 +294,13 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_blocked_by ON tickets(blocked_by)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tickets_blocked_on ON tickets(blocked_on)")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_tickets_ticket_key ON tickets(ticket_key) WHERE ticket_key IS NOT NULL")
-    _backfill_registries_and_keys(conn)
     conn.commit()
+    # TI-115: only take the write lock when there is something to backfill, so read-only
+    # CLI starts never contend.
+    if _backfill_needed(conn):
+        conn.execute("BEGIN IMMEDIATE")
+        _backfill_registries_and_keys(conn)
+        conn.commit()
     conn.close()
 
 
@@ -743,15 +766,28 @@ def _mentions(text, name):
     return re.search(rf"(?<!\w)@{re.escape(name)}(?!\w)", text, re.IGNORECASE) is not None
 
 
-def get_inbox(assignee):
+def get_conn_ro():
+    """Read-only connection (SQLite mode=ro): cannot write, cannot start a write transaction."""
+    conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_inbox(assignee, readonly=False, since_note_id=None):
     """Unseen items for `assignee` since their watermark, excluding entries they
     authored themselves: field updates on tickets assigned to them, plus notes that
     are either on a ticket assigned to them OR @mention them by name anywhere (own
     ticket or not — a mention is a direct flag, independent of assignment). Watermark
     is an id cursor, not a timestamp — avoids missing same-second events. Does not
-    consume the watermark — call mark_inbox_seen() for that."""
-    conn = get_conn()
+    consume the watermark — call mark_inbox_seen() for that.
+
+    readonly=True uses a mode=ro connection (the `inbox --peek` path). since_note_id=N
+    narrows to NOTES with id > N (events dropped: they have their own id space); it can
+    only shrink the set, never widen it past the agent's own watermark."""
+    conn = get_conn_ro() if readonly else get_conn()
     last_event_id, last_note_id = _watermark(conn, assignee)
+    if since_note_id is not None:
+        last_note_id = max(last_note_id, since_note_id)
     rows = conn.execute(
         "SELECT 'event' AS kind, e.id AS row_id, e.created_at AS ts, e.author, t.ticket_key, t.title, "
         "e.field, e.old_value, e.new_value, NULL AS text, t.assignee AS ticket_assignee, "
@@ -774,7 +810,8 @@ def get_inbox(assignee):
         if d["author"] and d["author"].strip().lower() == assignee.strip().lower():
             continue
         if d["kind"] == "event":
-            result.append(d)
+            if since_note_id is None:
+                result.append(d)
             continue
         own_ticket = d["ticket_assignee"] and d["ticket_assignee"].strip().lower() == assignee.strip().lower()
         mentioned = _mentions(d["text"], assignee)

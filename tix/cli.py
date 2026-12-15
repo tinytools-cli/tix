@@ -12,7 +12,10 @@ import click
 
 from . import db as tixdb
 
-tixdb.init_db()
+# TI-124: `init` and `doctor` must see the DB as it is (doctor never writes; init reports
+# whether it created it), so they skip the implicit create-on-import.
+if not (len(sys.argv) > 1 and sys.argv[1] in ("init", "doctor", "--version")):
+    tixdb.init_db()
 
 UPDATE_CACHE = Path.home() / ".tix" / "update-check.json"
 
@@ -253,7 +256,15 @@ def die_on_tix_error(fn, *args, **kwargs):
         raise SystemExit(1)
 
 
+def _tix_version():
+    try:
+        return pkg_version("tix")
+    except PackageNotFoundError:
+        return "dev"
+
+
 @click.group()
+@click.version_option(version=_tix_version(), prog_name="tix")
 @click.pass_context
 def cli(ctx):
     """tix — minimal ticket tracker for humans and agents.
@@ -303,7 +314,7 @@ def cli(ctx):
     new ticket, not a reopened or edited old one.
     """
     agent = os.environ.get("TIX_AGENT", "")
-    if agent and ctx.invoked_subcommand != "inbox":
+    if agent and ctx.invoked_subcommand not in ("inbox", "init", "doctor"):
         n = tixdb.count_inbox(agent)
         if n and _inbox_nudge_due(agent, n):
             click.echo(f"{n} ticket(s) changed — tix inbox", err=True)
@@ -1038,6 +1049,86 @@ def guard_check(transcript, fmt, conf, conf_only, checkpoint, session):
         # Fails open: a broken guard must never be able to wedge a session.
         result = {"decision": "allow", "reason": None}
     click.echo(json.dumps(result))
+
+
+# TI-124: `tix init` and `tix doctor` -- first-run setup and a read-only health check, so an
+# installer can set tix up on a fresh machine and verify it afterwards.
+def _slug(text):
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "project"
+
+
+@cli.command("init")
+@click.option("--project", "project_name", default=None, help="register a first project with this name (default: 'General' if no project exists yet)")
+@click.option("--key", default=None, help="ticket-number prefix for --project, e.g. GEN. Auto-derived if omitted.")
+def init_cmd(project_name, key):
+    """Set tix up on a new machine. Safe to run again: a second run changes nothing.
+
+    Creates the database (default ~/.tix/tix.db, or $TIX_DB_PATH) and registers a first
+    project. With no --project, registers 'General' (GEN) only if no project exists yet.
+    """
+    if key and not project_name:
+        raise click.UsageError("--key needs --project")
+    db_path = Path(tixdb.DB_PATH)
+    existed = db_path.exists()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    tixdb.init_db()
+    changed = not existed
+    projects = tixdb.list_projects_registry()
+    if project_name:
+        known = {p["name"].lower() for p in projects} | {p["key"].lower() for p in projects}
+        want = {project_name.lower()} | ({key.lower()} if key else set())
+        if want & known:
+            click.echo(f"project '{project_name}' already registered")
+        else:
+            row = die_on_tix_error(tixdb.add_project, project_name, str(db_path.parent / "projects" / _slug(project_name)), key)
+            click.echo(f"registered project '{row['name']}' -- key {row['key']}")
+            changed = True
+    elif not projects:
+        row = die_on_tix_error(tixdb.add_project, "General", str(db_path.parent / "projects" / "general"), "GEN")
+        click.echo(f"registered project '{row['name']}' -- key {row['key']}")
+        changed = True
+    click.echo(f"database: {db_path} ({'created' if not existed else 'already existed'})")
+    click.echo(f"tix version: {_tix_version()}")
+    click.echo("next: see docs/AGENT_SETUP.md to wire up your agents; run `tix doctor` to verify")
+    if not changed:
+        click.echo("already initialised -- nothing changed")
+
+
+@cli.command("doctor")
+def doctor_cmd():
+    """Check that this install works. One OK/FAIL line per check; exit 1 if any FAIL. Read-only."""
+    import shutil
+    failed = False
+
+    def report(ok, name, detail):
+        nonlocal failed
+        failed = failed or not ok
+        click.echo(f"{'OK  ' if ok else 'FAIL'} {name}: {detail}")
+
+    db_path = Path(tixdb.DB_PATH)
+    conn = None
+    try:
+        conn = tixdb.get_conn_ro()
+        conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        report(True, "database", f"opens read-only ({db_path})")
+    except Exception as e:
+        hint = " -- run `tix init`" if not db_path.exists() else ""
+        report(False, "database", f"cannot open {db_path}: {e}{hint}")
+    if conn is not None:
+        try:
+            have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            need = {"tickets", "projects", "notes", "ticket_events"}
+            if need <= have:
+                report(True, "schema", "core tables present")
+            else:
+                report(False, "schema", f"missing table(s): {', '.join(sorted(need - have))} -- run `tix init`")
+        except Exception as e:
+            report(False, "schema", str(e))
+        conn.close()
+    report(True, "version", _tix_version())
+    path_tix = shutil.which("tix")
+    report(bool(path_tix), "PATH", path_tix or "`tix` not found on PATH")
+    raise SystemExit(1 if failed else 0)
 
 
 if __name__ == "__main__":

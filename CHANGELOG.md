@@ -3,6 +3,19 @@
 All notable changes to tix are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.6.0] - 2026-12-15
+
+### Added
+- `tix init [--project NAME --key KEY]`: first-run setup for a new machine. Creates the database
+  (`~/.tix/tix.db`, or `$TIX_DB_PATH`), registers a first project (`General` / `GEN` if none exists
+  yet), and prints the database path, version and a pointer to `docs/AGENT_SETUP.md`. Idempotent: a
+  second run changes nothing and says so.
+- `tix doctor`: read-only health check, one `OK`/`FAIL` line each for database, schema, version and
+  whether `tix` is on `PATH`; exits 1 if any check fails. It never creates or writes the database.
+- `tix --version`.
+- `examples/tix-web.service`: a systemd user unit template for `tix-web` (port 8791 by default).
+- `docs/INSTALL.md`: one-command install with `pipx`, then `tix init` and `tix doctor`.
+
 ## [0.5.0] - 2026-12-10
 
 ### Added

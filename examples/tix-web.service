@@ -1,0 +1,23 @@
+# Example systemd USER unit for the tix web dashboard.
+# Copy to ~/.config/systemd/user/tix-web.service, replace every UPPERCASE placeholder,
+# then:  systemctl --user daemon-reload && systemctl --user enable --now tix-web.service
+# (For it to survive logout:  loginctl enable-linger $USER)
+#
+# TIX_WEB_COMMAND  full path to the tix-web executable, e.g. the output of `command -v tix-web`
+# TIX_DB_FILE      full path to the database, e.g. /home/USER/.tix/tix.db (the `tix init` default)
+# TIX_WEB_PORT     TCP port to listen on (default 8791; the dashboard binds 127.0.0.1 only)
+
+[Unit]
+Description=tix web dashboard
+After=network.target
+
+[Service]
+Type=simple
+Environment=TIX_DB_PATH=TIX_DB_FILE
+Environment=TIX_WEB_PORT=8791
+ExecStart=TIX_WEB_COMMAND
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

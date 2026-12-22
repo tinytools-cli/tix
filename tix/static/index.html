@@ -720,7 +720,12 @@ async function trySave(payload) {
 async function del() {
   if (!editingId) return;
   if (!confirm(`delete ${editingKey}?`)) return;
-  await api(`/api/tickets/${editingId}`, { method: 'DELETE' });
+  try {
+    await api(`/api/tickets/${editingId}`, { method: 'DELETE' });
+  } catch (err) {
+    alert('Error: ' + (err.message || err));
+    return;
+  }
   closeModal();
   refresh();
   loadStats();

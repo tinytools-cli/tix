@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -11,6 +11,12 @@ from . import db as tixdb
 tixdb.init_db()
 
 app = FastAPI(title="tix")
+
+
+@app.exception_handler(tixdb.TixError)
+def tix_error(request, exc):
+    """Any refused change is the caller's to fix: a 400 with the reason, never a bare 500."""
+    return JSONResponse({"detail": str(exc)}, status_code=400)
 
 
 class TicketIn(BaseModel):
@@ -114,7 +120,11 @@ def api_patch(tid: str, patch: TicketPatch):
 
 @app.delete("/api/tickets/{tid}")
 def api_delete(tid: str):
-    tixdb.delete_ticket(_resolve_or_404(tid))
+    real_id = _resolve_or_404(tid)
+    try:
+        tixdb.delete_ticket(real_id)
+    except tixdb.TixError as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 

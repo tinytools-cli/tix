@@ -3,6 +3,24 @@
 All notable changes to tix are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.7.1] - 2026-12-21
+
+### Fixed
+- A failed web request (deleting a ticket that has children, or sending an invalid status or type)
+  no longer leaves the database locked for every other writer until `tix-web` is restarted. Every
+  database operation now rolls back and closes on failure.
+- The web API answers a refused change with 400 or 409 and the reason instead of a bare 500, and the
+  web page shows the reason when a delete is refused.
+- `tix rm` on a ticket that still has children, or that other tickets are blocked by, prints which
+  tickets are in the way instead of a traceback. Nothing is deleted.
+- Simultaneous `tix add` calls in one project no longer fail with `UNIQUE constraint failed`. The same
+  fix covers simultaneous `tix project add` calls.
+- Tickets sort by priority as urgent, high, med, low in `list`, `search` and the web page. "high" used
+  to sort last.
+- `tix search` (and the web search box) finds tickets containing all the words, in any order and across
+  fields and notes, instead of only the exact phrase. Put double quotes inside the argument for an exact
+  phrase: `tix search '"vendor refund"'`. `%` and `_` are matched literally.
+
 ## [0.7.0] - 2026-12-21
 
 **Behaviour change:** closing a ticket that has no notes, and setting a ticket to `blocked` without

@@ -64,11 +64,14 @@ short description warns.
 
 ## `tix rm TID`
 
-Delete a ticket (by ticket key or id).
+Delete a ticket (by ticket key or id). Refused while it still has child tickets, or while other
+tickets are marked as blocked by it.
 
 ## `tix search TEXT`
 
 Full-text search across title, description, tags, project, team, assignee, key, and notes.
+Every word must appear somewhere on the ticket, in any order; case doesn't matter. For an exact
+phrase, put double quotes inside the argument: `tix search '"vendor refund"'`.
 
 ## `tix activity`
 

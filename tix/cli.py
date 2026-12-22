@@ -775,9 +775,10 @@ def update(tid, title, desc, append_desc, status, priority, type_, parent, block
 @cli.command()
 @click.argument("tid")
 def rm(tid):
-    """Delete a ticket (by ticket key or id)."""
+    """Delete a ticket (by ticket key or id). Refused while it still has child tickets, or
+    while other tickets are marked as blocked by it."""
     real_id = resolve_tid(tid)
-    tixdb.delete_ticket(real_id)
+    die_on_tix_error(tixdb.delete_ticket, real_id)
     click.echo(f"deleted #{real_id}")
 
 
@@ -785,6 +786,8 @@ def rm(tid):
 @click.argument("text")
 def search(text):
     """Full-text search across title, description, tags, project, team, assignee, key, and notes.
+    Every word must appear somewhere on the ticket, in any order; case doesn't matter. For an
+    exact phrase, put double quotes inside the argument: tix search '"vendor refund"'.
     Prints a short description preview under each match, since the match may be in the
     description or a note rather than the title -- run `tix show <key>` to read the rest."""
     rows = tixdb.search_tickets(text)

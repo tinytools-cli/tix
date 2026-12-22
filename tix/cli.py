@@ -19,6 +19,22 @@ if not (len(sys.argv) > 1 and sys.argv[1] in ("init", "doctor", "--version")):
 
 UPDATE_CACHE = Path.home() / ".tix" / "update-check.json"
 
+# TI-122: warn (never block) when opus is declared on a ticket whose description is shorter than this.
+OPUS_SHORT_DESC_CHARS = 200
+# TI-112: story/task/bug without an Acceptance Criteria section / done-when line. Warning only for now;
+# flip to True to make `tix add` reject instead.
+AC_MISSING_IS_ERROR = False
+AC_CHECKED_TYPES = ("story", "task", "bug")
+# TI-121: shown when closing a ticket that has no notes.
+NOTE_TEMPLATE = """\
+cannot close a ticket with no note. Add one first (tix note add <KEY> "..."), covering:
+  1. What you actually did
+  2. Where the output is (absolute paths, commits, ticket keys)
+  3. What you found (findings, constraints, dead ends)
+  4. What you did NOT do, and why
+  5. Open questions for the human
+Or, if there is truly nothing to say: --no-note-reason "<why>" (logged as a note on the ticket)."""
+
 
 def _version_tuple(v):
     try:
@@ -240,6 +256,18 @@ def fmt_snippet(desc, width=120):
     return text[:width] + ("..." if len(text) > width else "")
 
 
+def _warn_opus_short(model, desc):
+    """TI-122: warning only."""
+    if (model or "").strip().lower() == "opus" and len((desc or "").strip()) < OPUS_SHORT_DESC_CHARS:
+        click.echo("warning: opus declared on a short ticket: confirm it needs design/debug judgement", err=True)
+
+
+def _has_acceptance(desc):
+    """TI-112: an '## Acceptance Criteria' header or a 'done when' / 'done-when' line."""
+    return bool(re.search(r"^\s*##\s+Acceptance Criteria\b|^[\s>*_-]*done[- ]when\b", desc or "",
+                          re.IGNORECASE | re.MULTILINE))
+
+
 def resolve_tid(identifier):
     tid = tixdb.resolve_ticket_id(identifier)
     if tid is None:
@@ -351,6 +379,17 @@ def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, pr
     blocked_by_id = resolve_tid(blocked_by) if blocked_by else None
     created_at = parse_created_at(created_at)
     by = resolve_by(by)
+    if status == "blocked" and not (blocked_on or "").strip():
+        click.echo("status blocked needs --blocked-on <person or ticket key> (e.g. --blocked-on alice, --blocked-on GEN-3)", err=True)
+        raise SystemExit(1)
+    if type_ in AC_CHECKED_TYPES and not _has_acceptance(desc):
+        msg = (f"{type_} has no '## Acceptance Criteria' section (or 'done-when' line) in --desc: "
+               "say how someone can check it is done")
+        if AC_MISSING_IS_ERROR:
+            click.echo("error: " + msg, err=True)
+            raise SystemExit(1)
+        click.echo("warning: " + msg, err=True)
+    _warn_opus_short(model, desc)
     tid = die_on_tix_error(tixdb.add_ticket, type_, title, desc, status, priority, parent_id, project, team, assignee, model, tags, blocked_by_id, created_at, by, blocked_on)
     t = tixdb.get_ticket(tid)
     click.echo(f"created {t['ticket_key'] or ('#' + str(tid))}")
@@ -375,6 +414,9 @@ def list_cmd(status, type_, priority, parent, blocked_by, blocked_on, project, t
     parent_id = resolve_tid(parent) if parent else None
     blocked_by_id = resolve_tid(blocked_by) if blocked_by else None
     rows = tixdb.list_tickets(status, type_, priority, parent_id, project, team, assignee, model, blocked_by_id, blocked_on)
+    if blocked_on == "":  # TI-120: --blocked-on '' = blocked tickets still missing a reason
+        rows = [t for t in rows if t["status"] == "blocked" and not (t.get("blocked_on") or "").strip()]
+        click.echo(f"{len(rows)} blocked ticket(s) with no --blocked-on", err=True)
     if open_ and not status:
         rows = [t for t in rows if t["status"] not in tixdb.CLOSED_STATUSES]
     if not rows:
@@ -655,8 +697,9 @@ def decisions(project, search):
 @click.option("--tags", default=None)
 @click.option("--staging-sha", "staging_sha", default=None, help="commit id (7-40 hex) live on staging. Pass \"\" to clear.")
 @click.option("--prod-sha", "prod_sha", default=None, help="commit id (7-40 hex) live in production. Pass \"\" to clear.")
+@click.option("--no-note-reason", "no_note_reason", default=None, help="escape hatch for closing (done/in_prod) a ticket that has no notes: why. Logged as a note on the ticket.")
 @click.option("--by", default=None, help="who's making this change — defaults to $TIX_AGENT if set. Used to skip your own entries in your inbox, nothing else.")
-def update(tid, title, desc, append_desc, status, priority, type_, parent, blocked_by, blocked_on, project, team, assignee, model, tags, staging_sha, prod_sha, by):
+def update(tid, title, desc, append_desc, status, priority, type_, parent, blocked_by, blocked_on, project, team, assignee, model, tags, staging_sha, prod_sha, no_note_reason, by):
     """Update fields on a ticket (by ticket key or id)."""
     real_id = resolve_tid(tid)
     fields = {}
@@ -704,7 +747,25 @@ def update(tid, title, desc, append_desc, status, priority, type_, parent, block
     if not fields:
         click.echo("nothing to update", err=True)
         raise SystemExit(1)
-    t = die_on_tix_error(tixdb.update_ticket, real_id, resolve_by(by), **fields)
+    by = resolve_by(by)
+    if fields.get("status") == "blocked":  # TI-120
+        current_on = blocked_on if blocked_on is not None else (tixdb.get_ticket(real_id).get("blocked_on") or "")
+        if not current_on.strip():
+            click.echo("status blocked needs --blocked-on <person or ticket key> (e.g. --blocked-on alice, --blocked-on GEN-3)", err=True)
+            raise SystemExit(1)
+    closing_reason = None
+    if fields.get("status") in tixdb.CLOSED_STATUSES:  # TI-121
+        if not tixdb.list_notes(real_id):
+            if no_note_reason and no_note_reason.strip():
+                closing_reason = no_note_reason.strip()
+            else:
+                click.echo(NOTE_TEMPLATE, err=True)
+                raise SystemExit(1)
+    if model is not None:  # TI-122
+        _warn_opus_short(model, fields.get("description", tixdb.get_ticket(real_id).get("description") or ""))
+    t = die_on_tix_error(tixdb.update_ticket, real_id, by, **fields)
+    if closing_reason:
+        die_on_tix_error(tixdb.add_note, real_id, f"closed without note: {closing_reason}", by)
     click.echo(f"updated {t['ticket_key'] or ('#' + str(real_id))}")
     if fields.get("status") == "in_progress":
         _model_nudge(t["model"])

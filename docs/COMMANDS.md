@@ -26,6 +26,10 @@ Add a new ticket.
 | `--created-at TEXT` | backdate the ticket's created/updated time (ISO date or datetime, e.g. `2026-08-15`) — for importing history, not normal use |
 | `--by TEXT` | who's creating this — defaults to `$TIX_AGENT` if set. Used to skip your own entries in your inbox, nothing else. |
 
+`--status blocked` requires `--blocked-on`. `add` warns (never blocks) if a story, task or bug has no
+`## Acceptance Criteria` section or `done-when` line in `--desc`, or if `opus` is declared on a
+description shorter than 200 characters.
+
 ## `tix list`
 
 List tickets, optionally filtered.
@@ -33,6 +37,7 @@ List tickets, optionally filtered.
 Flags: `--status`, `--type`, `--priority`, `--parent`, `--blocked-by`, `--project`, `--team`,
 `--assignee`, `--model`, `--blocked-on` — same choices as `add`, all optional, combine as an AND filter.
 Assignee matching is case-insensitive.
+`--blocked-on ''` lists blocked tickets that are missing a reason.
 
 ## `tix show TID`
 
@@ -51,6 +56,11 @@ Same flags as `add` (`--title`, `--desc`, `--status`, `--priority`, `--type`, `-
 | `--blocked-on TEXT` | person or ticket key this waits on. Pass `""` to clear. |
 | `--append-desc TEXT` | append to the description (blank line between) instead of replacing it; `-` reads stdin. |
 | `--staging-sha TEXT` / `--prod-sha TEXT` | commit id (7-40 hex) live on staging / in production. Pass `""` to clear. |
+| `--no-note-reason TEXT` | close a ticket that has no notes: why. Logged as a note. |
+
+Rules: `--status blocked` needs `--blocked-on` (a value already on the ticket counts). `--status done`
+or `in_prod` needs at least one note (`tix note add`) or `--no-note-reason`. Declaring `opus` on a
+short description warns.
 
 ## `tix rm TID`
 

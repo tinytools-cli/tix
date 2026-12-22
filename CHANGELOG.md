@@ -3,6 +3,26 @@
 All notable changes to tix are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.7.0] - 2026-12-21
+
+**Behaviour change:** closing a ticket that has no notes, and setting a ticket to `blocked` without
+a reason, now fail (exit 1). Scripts that do either need `tix note add` / `--no-note-reason`, or
+`--blocked-on`.
+
+### Added
+- `tix update --no-note-reason "<why>"`: close a ticket that has no notes; the reason is logged as a
+  note.
+- `tix add` warns when a story, task or bug has no `## Acceptance Criteria` section or `done-when`
+  line in `--desc`. Warning only.
+- `tix add` / `tix update` warn when `--model opus` is declared on a description shorter than 200
+  characters. Warning only.
+- `tix list --blocked-on ''`: list blocked tickets that are missing a reason.
+
+### Changed
+- `--status blocked` (on `add` and `update`) requires `--blocked-on <person or ticket key>`. A value
+  already on the ticket counts.
+- `--status done` / `in_prod` requires at least one note on the ticket, or `--no-note-reason`.
+
 ## [0.6.0] - 2026-12-15
 
 ### Added

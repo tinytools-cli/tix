@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import stat
 import sys
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -15,7 +16,10 @@ from . import db as tixdb
 # TI-124: `init` and `doctor` must see the DB as it is (doctor never writes; init reports
 # whether it created it), so they skip the implicit create-on-import.
 if not (len(sys.argv) > 1 and sys.argv[1] in ("init", "doctor", "--version")):
-    tixdb.init_db()
+    try:
+        tixdb.init_db()
+    except tixdb.TixError as e:
+        sys.exit(f"tix: {e}")
 
 UPDATE_CACHE = Path.home() / ".tix" / "update-check.json"
 
@@ -47,9 +51,10 @@ def _check_for_update():
     """Return (latest, installed) when it's time to NOTIFY about a pending update,
     None otherwise. Two separate throttles, easy to conflate:
 
-    1. THE NETWORK CHECK -- at most once every 24h (cache["last_checked"]),
-       purely to avoid hammering GitHub's API. Independent of whether we've
-       already told anyone about the result.
+    1. THE NETWORK CHECK -- at most one ATTEMPT every 24h (cache["last_checked"]),
+       successful or not: retrying a failed one would cost an offline user the
+       3 s timeout on every command. Independent of whether we've already told
+       anyone about the result. $TIX_NO_UPDATE_CHECK=1 turns all of this off.
     2. THE NOTIFICATION -- fires once when a new version first appears, once
        more ~2 days later if still not upgraded, then goes quiet on that
        version forever (tell the human, ask if they
@@ -58,6 +63,8 @@ def _check_for_update():
 
     Never raises: a broken update check must never break the command someone's
     actually trying to run."""
+    if os.environ.get("TIX_NO_UPDATE_CHECK", "0") not in ("", "0"):
+        return None
     try:
         installed = pkg_version("tix")
     except PackageNotFoundError:
@@ -81,6 +88,7 @@ def _check_for_update():
             stale = True
 
     if stale:
+        cache["last_checked"] = now.isoformat()
         try:
             req = urllib.request.Request(
                 "https://api.github.com/repos/tinytools-cli/tix/releases/latest",
@@ -90,7 +98,6 @@ def _check_for_update():
                 fetched = json.loads(resp.read()).get("tag_name", "").lstrip("v")
             if fetched:
                 latest = fetched
-                cache["last_checked"] = now.isoformat()
                 cache["latest"] = latest
         except Exception:
             pass  # keep whatever `latest` the cache already had, if any
@@ -123,24 +130,6 @@ def _check_for_update():
         pass
 
     return (latest, installed) if fire else None
-
-
-def _model_nudge(model):
-    """Soft nudge only -- same tone as the inbox/update-available nudges.
-
-    --model records intent, not what actually ran the work: nothing stops an agent
-    from filing --model X and then doing the work itself in whatever session it
-    already has open. tix has no way to detect what model is actually calling it
-    (no env var exposes that), so this can't catch a real mismatch in either
-    direction -- cheap ticket done in an expensive session, or an expensive
-    ticket done on the cheap by a session that should have escalated. It can
-    only remind, on every touch of the ticket, that the declared model is a
-    dispatch instruction, not documentation -- covers every --model value, not
-    just haiku."""
-    if model:
-        click.echo(f"[tix nudge] declared model: {model} -- if you're not already running as "
-                    f"{model}, spawn a sub-agent on it for this rather than doing it in place.",
-                    err=True)
 
 
 INBOX_NUDGE_STATE = Path.home() / ".tix" / "inbox-nudge.json"
@@ -176,6 +165,56 @@ def _inbox_nudge_due(agent, n):
     except Exception:
         pass
     return True
+
+
+# 5.2: how much `list`, `search` and `inbox` print before pointing at --all.
+DEFAULT_LIMIT = 50
+NOTE_PREVIEW_CHARS = 500
+
+
+def _row_limit(show_all, parsed_by_scripts=False):
+    """How many rows to print; None = all. $TIX_LIMIT sets the number everywhere (0 = no limit).
+
+    `tix list` (parsed_by_scripts) is cut short only for a reader: a terminal, or an agent's shell
+    tool, which captures to a file. Into a pipe it stays complete, because a script that silently
+    lost rows would act on a wrong picture."""
+    if show_all:
+        return None
+    try:
+        return max(0, int(os.environ["TIX_LIMIT"])) or None
+    except (KeyError, ValueError):
+        pass
+    if parsed_by_scripts and not sys.stdout.isatty():
+        try:
+            piped = stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
+        except (OSError, ValueError):
+            piped = True
+        if piped or not os.environ.get("CLAUDECODE"):
+            return None
+    return DEFAULT_LIMIT
+
+
+def _echo_more(total, limit, hint):
+    """The "there is more" line. On stderr, so it can never be read as a row."""
+    if limit is not None and total > limit:
+        click.echo(f"{total - limit} more, use {hint}", err=True)
+
+
+def _clip(text, width):
+    text = str(text)
+    return text if len(text) <= width else f"{text[:width]}... (+{len(text) - width} chars)"
+
+
+def _dash_is_stdin(value, option):
+    """'-' means "read it from stdin", as in `note add`. Empty input is an error, so a broken pipe
+    can't blank a field."""
+    if value != "-":
+        return value
+    text = sys.stdin.read().rstrip("\n")
+    if not text.strip():
+        click.echo(f"{option} - got empty text on stdin -- nothing changed", err=True)
+        raise SystemExit(1)
+    return text
 
 
 def resolve_by(by):
@@ -279,6 +318,12 @@ def resolve_tid(identifier):
 def die_on_tix_error(fn, *args, **kwargs):
     try:
         return fn(*args, **kwargs)
+    except tixdb.NeedsNote:
+        click.echo(NOTE_TEMPLATE, err=True)
+        raise SystemExit(1)
+    except tixdb.NeedsBlockedOn:
+        click.echo("status blocked needs --blocked-on <person or ticket key> (e.g. --blocked-on alice, --blocked-on NS-3)", err=True)
+        raise SystemExit(1)
     except tixdb.TixError as e:
         click.echo(str(e), err=True)
         raise SystemExit(1)
@@ -297,49 +342,35 @@ def _tix_version():
 def cli(ctx):
     """tix — minimal ticket tracker for humans and agents.
 
-    First time using a project or team? Register it first:
+    \b
+    Typical use:
+      tix search "words"                 look for earlier work first
+      tix add "title" --project WEB --model sonnet --assignee alice --desc "why; done when: ..."
+      tix update WEB-1 --status in_progress
+      tix note add WEB-1 "what was done, where, what was found"
+      tix update WEB-1 --status done     needs a note first
+      tix inbox                          what others changed on your tickets
 
-      tix project add "North Star" --key NS
-      tix team add "Exco"
+    \b
+    Rules the commands enforce:
+      --project and --model are required on add. Register a project once:
+        tix project add "Website" --key WEB --folder /absolute/path
+      status blocked needs --blocked-on <person or ticket key>
+      status done / in_prod needs a note, or --no-note-reason "why"
 
-    Then reference either by name or key everywhere else.
+    \b
+    Size: project = months; epic = weeks; story/task/bug/support = hours to a couple of
+    days (put them under an epic with --parent).
+    Model: the one that should do the work: haiku = triage, sonnet = ordinary work,
+    opus = design and hard debugging, or a full model id.
 
-    Scale, roughly  — get the ticket at the right
-    altitude before you create it:
+    \b
+    Environment: TIX_AGENT = your name (default author, whose inbox).
+    TIX_LIMIT = rows shown by list/search/inbox (default 50, 0 = all).
 
-      project = multi-month or permanent initiative (e.g. North Star, tix itself)
-      epic    = weeks to a month of work — the biggest thing that goes IN a project
-      story/task/bug/support = an hour to a couple of days
-
-    If something will take more than a couple of days, it's not a task — make it an epic
-    and break it into tasks under it (--parent).
-
-    Every ticket also requires --model. Recommended convention: choose
-    the model to fit the task, to minimize cost AND maximize fit — decide BEFORE you start,
-    don't inherit a default. This field is where that judgement gets declared, not paperwork
-    after the fact.
-
-      haiku  = triage, classification, extraction, checks against a clear rule
-      sonnet = ordinary implementation, day-to-day work
-      opus   = design, hard debugging, consequential judgement
-
-    Recurring work is where an oversized default actually costs you: a one-off on the wrong
-    model costs once, but a job that wakes every few hours is a standing bill, not a single
-    charge. Cheap is not careless, though — where being wrong is expensive (deletion,
-    credentials, anything outward-facing), pay for the better model.
-
-    Once you set it, use that model for the task — the field records a commitment, not just
-    a label after the fact. If a piece of work has parts that genuinely need different
-    models by complexity, split it into separate tickets rather than picking one model for
-    the whole thing.
-
-    A ticket is history, not a current-state doc  It records a decision and
-    what it cost — why X was set to Y, on what date, what dead ends came first. Don't edit a
-    closed ticket to keep it "current" as reality moves on; that destroys the record and gives
-    you no way to tell which of several edits is the live answer. What's true RIGHT NOW belongs
-    in a doc (INFRASTRUCTURE.md, a project's own docs, whatever's canonical for that thing) —
-    the ticket links to it, never the reverse. A later change to something already-closed is a
-    new ticket, not a reopened or edited old one.
+    \b
+    Run `tix <command> --help` for every option. Why these conventions:
+    https://github.com/tinytools-cli/tix/blob/main/docs/CONVENTIONS.md
     """
     agent = os.environ.get("TIX_AGENT", "")
     if agent and ctx.invoked_subcommand not in ("inbox", "init", "doctor"):
@@ -358,12 +389,12 @@ def cli(ctx):
 @click.argument("title")
 @click.option("--type", "type_", default="task", type=click.Choice(tixdb.TYPES),
               help="epic = weeks-to-a-month of work. story/task/bug/support = hours to a couple of days.")
-@click.option("--desc", default="", help="lead with the one-line purpose, like a commit message subject -- "
+@click.option("--desc", default="", help="'-' reads it from stdin. Lead with the one-line purpose, like a commit message subject -- "
                                           "'tix search' shows the first ~120 characters of this as a preview, "
                                           "so a vague opener means an agent can't tell relevance without opening it.")
 @click.option("--status", default="todo", type=click.Choice(tixdb.STATUSES))
 @click.option("--priority", default="med", type=click.Choice(tixdb.PRIORITIES))
-@click.option("--parent", "parent", default=None, help="parent ticket key or id (must be an epic)")
+@click.option("--parent", "parent", default=None, help="parent ticket key or id, usually an epic")
 @click.option("--blocked-by", "blocked_by", default=None, help="ticket key or id this is stuck behind — a reference only, not enforced")
 @click.option("--blocked-on", "blocked_on", default="", help="who/what this waits on: a person (alice) or a ticket key (NS-3). Structured, filterable via `tix list --blocked-on`.")
 @click.option("--project", required=True, help="required — project name or key, must already be registered (tix project add)")
@@ -371,17 +402,16 @@ def cli(ctx):
 @click.option("--assignee", default="")
 @click.option("--model", required=True, help="required — haiku (triage/extraction) / sonnet (implementation) / opus (design/hard debugging), or a full model id. Decide before starting, use it for the task.")
 @click.option("--tags", default="")
+@click.option("--no-note-reason", "no_note_reason", default="", help="needed with --status done/in_prod: a new ticket has no notes, so say why it starts closed. Logged as a note.")
 @click.option("--created-at", default=None, help="backdate the ticket's created/updated time (ISO date or datetime, e.g. 2026-08-15) — for importing history, not normal use")
 @click.option("--by", default=None, help="who's creating this — defaults to $TIX_AGENT if set. Used to skip your own entries in your inbox, nothing else.")
-def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, project, team, assignee, model, tags, created_at, by):
+def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, project, team, assignee, model, tags, no_note_reason, created_at, by):
     """Add a new ticket."""
+    desc = _dash_is_stdin(desc, "--desc")
     parent_id = resolve_tid(parent) if parent else None
     blocked_by_id = resolve_tid(blocked_by) if blocked_by else None
     created_at = parse_created_at(created_at)
     by = resolve_by(by)
-    if status == "blocked" and not (blocked_on or "").strip():
-        click.echo("status blocked needs --blocked-on <person or ticket key> (e.g. --blocked-on alice, --blocked-on GEN-3)", err=True)
-        raise SystemExit(1)
     if type_ in AC_CHECKED_TYPES and not _has_acceptance(desc):
         msg = (f"{type_} has no '## Acceptance Criteria' section (or 'done-when' line) in --desc: "
                "say how someone can check it is done")
@@ -390,10 +420,9 @@ def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, pr
             raise SystemExit(1)
         click.echo("warning: " + msg, err=True)
     _warn_opus_short(model, desc)
-    tid = die_on_tix_error(tixdb.add_ticket, type_, title, desc, status, priority, parent_id, project, team, assignee, model, tags, blocked_by_id, created_at, by, blocked_on)
+    tid = die_on_tix_error(tixdb.add_ticket, type_, title, desc, status, priority, parent_id, project, team, assignee, model, tags, blocked_by_id, created_at, by, blocked_on, no_note_reason)
     t = tixdb.get_ticket(tid)
     click.echo(f"created {t['ticket_key'] or ('#' + str(tid))}")
-    _model_nudge(t["model"])
 
 
 @cli.command("list")
@@ -409,8 +438,9 @@ def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, pr
 @click.option("--model", default=None)
 @click.option("--tree", is_flag=True, help="nest children under their parent (indented). A child whose parent is filtered out of this listing shows at top level.")
 @click.option("--open", "open_", is_flag=True, help="only open tickets (everything but done and in_prod; on_staging counts as open, it is waiting for prod). Shortcut for the common view; ignored if --status is given.")
-def list_cmd(status, type_, priority, parent, blocked_by, blocked_on, project, team, assignee, model, tree, open_):
-    """List tickets, optionally filtered."""
+@click.option("--all", "show_all", is_flag=True, help="print every match. Without it a terminal (or an agent's shell) gets the first 50; output piped to another program is always complete.")
+def list_cmd(status, type_, priority, parent, blocked_by, blocked_on, project, team, assignee, model, tree, open_, show_all):
+    """List tickets, optionally filtered. Most urgent first."""
     parent_id = resolve_tid(parent) if parent else None
     blocked_by_id = resolve_tid(blocked_by) if blocked_by else None
     rows = tixdb.list_tickets(status, type_, priority, parent_id, project, team, assignee, model, blocked_by_id, blocked_on)
@@ -422,10 +452,14 @@ def list_cmd(status, type_, priority, parent, blocked_by, blocked_on, project, t
     if not rows:
         click.echo("no tickets")
         return
-    if not tree:
-        for t in rows:
-            click.echo(fmt_row(t))
-        return
+    lines = [fmt_row(t) for t in rows] if not tree else _tree_lines(rows)
+    limit = _row_limit(show_all, parsed_by_scripts=True)
+    for line in lines[:limit]:
+        click.echo(line)
+    _echo_more(len(lines), limit, "`tix list --all` with the same filters, or narrow them (--open, --project, --assignee)")
+
+
+def _tree_lines(rows):
     in_listing = {t["id"] for t in rows}
     children: dict = {}
     roots = []
@@ -434,25 +468,29 @@ def list_cmd(status, type_, priority, parent, blocked_by, blocked_on, project, t
             children.setdefault(t["parent_id"], []).append(t)
         else:
             roots.append(t)
+    lines, done = [], set()
 
     def emit(t, depth):
-        indent = "    " * (depth - 1) + "  └─ " if depth else ""
-        click.echo(indent + fmt_row(t))
+        if t["id"] in done:
+            return
+        done.add(t["id"])
+        lines.append(("    " * (depth - 1) + "  └─ " if depth else "") + fmt_row(t))
         for c in children.get(t["id"], []):
             emit(c, depth + 1)
 
-    for r in roots:
-        emit(r, 0)
+    # rows after roots: tickets in a parent loop (possible in older data) have no root, so without
+    # this they would not be printed at all
+    for t in roots + rows:
+        emit(t, 0)
+    return lines
 
 
 @cli.group()
 def project():
     """Register and list projects. A project must be registered before tickets can use it.
 
-    A project is a multi-month or permanent initiative (a product line, a major buildout, tix itself) —
-    not a single piece of work. If it'll be done in weeks, that's an epic inside a project,
-    not a project of its own.
-    """
+    A project is a multi-month or permanent initiative, not a single piece of work. If it'll be
+    done in weeks, that's an epic inside a project."""
 
 
 @project.command("add")
@@ -460,9 +498,7 @@ def project():
 @click.option("--key", default=None, help="2-letter code for ticket numbers, e.g. NS. Auto-derived if omitted.")
 @click.option("--folder", required=True,
               help="required — absolute path where this project's context/files/downloads live. "
-                   "Created if missing. Not just for codebases — every project gets one. "
-                   "Standard structure inside it is still being defined (IS-13); for now this "
-                   "just reserves the location.")
+                   "Created if missing. Not just for codebases — every project gets one.")
 def project_add(name, key, folder):
     row = die_on_tix_error(tixdb.add_project, name, folder, key)
     verb = {"created": "registered", "updated": "updated", "unchanged": "already registered"}[row.get("_state", "created")]
@@ -555,7 +591,6 @@ def show(tid):
             who = f" ({n['author']})" if n["author"] else ""
             mark = _decision_tag(n) + " " if n.get("kind") == "decision" else ""
             click.echo(f"  [{fmt_ts(n['created_at'])}]{who} {mark}{n['text']}")
-    _model_nudge(t["model"])
 
 
 def _decision_tag(n):
@@ -585,21 +620,17 @@ def note():
 @click.option("--by", "decided_by", default=None, help="with --decision: who decided (e.g. Alice)")
 @click.option("--channel", default=None, help="with --decision: where it was said, e.g. chat:12345 (channel:message-id)")
 def note_add(tid, text, author, created_at, decision, decided_by, channel):
-    """Add a note. This is how you FINISH a ticket — a status flip alone tells the next
-    reader nothing (). Before `tix update
-    <KEY> --status done`, always `tix note add <KEY> "..."` covering, in order:
+    """Add a note. This is how you FINISH a ticket: before `tix update <KEY> --status done`,
+    write down, for someone with none of your context:
 
     \b
-    1. What you actually did — not just what the ticket asked for.
-    2. Where the output is — file paths, commit hashes, ticket keys, service names. Absolute paths.
-    3. What you found — the finding, the constraint, the dead end. Highest-value part, most-skipped.
-    4. What you did NOT do — scope you left, and why.
-    5. Open questions for whoever owns this — anything you couldn't decide alone.
+    1. What you actually did (not just what the ticket asked for).
+    2. Where the output is: absolute paths, commit hashes, ticket keys, service names.
+    3. What you found: the finding, the constraint, the dead end. Most useful, most skipped.
+    4. What you did NOT do, and why.
+    5. Open questions you couldn't decide alone.
 
-    Write it for someone with none of your context — that's exactly who reads it,
-    including you next week with the session gone. Say plainly if something failed,
-    was skipped, or is unverified — a note that reads as success when the work was
-    partial is worse than no note, because it's trusted.
+    Say plainly if something failed, was skipped, or is unverified.
 
     Shell-safe for long or code-heavy notes: pass TEXT as '-' and the note is read from
     stdin. With a QUOTED heredoc delimiter the shell expands nothing, so backticks, $VARS,
@@ -669,7 +700,7 @@ def note_list(tid):
 def decisions(project, search):
     """List recorded decisions (notes added with `tix note add --decision`), newest first:
     date, ticket, who decided, channel, and the verbatim words. Check here before asking
-    the owner something they may already have answered."""
+    for a decision that may already have been made."""
     rows = tixdb.list_decisions(project=project, search=search)
     if not rows:
         click.echo("no decisions")
@@ -682,12 +713,12 @@ def decisions(project, search):
 @cli.command()
 @click.argument("tid")
 @click.option("--title", default=None)
-@click.option("--desc", default=None, help="REPLACES the whole description (use --append-desc to add to it).")
+@click.option("--desc", default=None, help="REPLACES the whole description (use --append-desc to add to it). '-' reads it from stdin.")
 @click.option("--append-desc", "append_desc", default=None, help="append to the existing description (blank line between), instead of replacing it. Pass '-' to read the text from stdin.")
 @click.option("--status", default=None, type=click.Choice(tixdb.STATUSES))
 @click.option("--priority", default=None, type=click.Choice(tixdb.PRIORITIES))
 @click.option("--type", "type_", default=None, type=click.Choice(tixdb.TYPES))
-@click.option("--parent", default=None, help="parent ticket key or id")
+@click.option("--parent", default=None, help="parent ticket key or id, usually an epic. Pass \"\" to clear.")
 @click.option("--blocked-by", "blocked_by", default=None, help="ticket key or id this is stuck behind. Pass \"\" to clear.")
 @click.option("--blocked-on", "blocked_on", default=None, help="person (alice) or ticket key (NS-3) this waits on. Pass \"\" to clear.")
 @click.option("--project", default=None)
@@ -709,15 +740,12 @@ def update(tid, title, desc, append_desc, status, priority, type_, parent, block
         click.echo("--desc and --append-desc are mutually exclusive", err=True)
         raise SystemExit(1)
     if desc is not None:
-        fields["description"] = desc
+        fields["description"] = _dash_is_stdin(desc, "--desc")
     if append_desc is not None:
-        if append_desc == "-":
-            append_desc = sys.stdin.read().rstrip("\n")
+        append_desc = _dash_is_stdin(append_desc, "--append-desc")
         if not append_desc.strip():
             click.echo("--append-desc text is empty -- nothing changed", err=True)
             raise SystemExit(1)
-        current = tixdb.get_ticket(real_id).get("description") or ""
-        fields["description"] = f"{current}\n\n{append_desc}" if current else append_desc
     if status is not None:
         fields["status"] = status
     if priority is not None:
@@ -725,7 +753,7 @@ def update(tid, title, desc, append_desc, status, priority, type_, parent, block
     if type_ is not None:
         fields["type"] = type_
     if parent is not None:
-        fields["parent_id"] = resolve_tid(parent)
+        fields["parent_id"] = resolve_tid(parent) if parent else None
     if blocked_by is not None:
         fields["blocked_by"] = resolve_tid(blocked_by) if blocked_by else None
     if blocked_on is not None:
@@ -744,32 +772,14 @@ def update(tid, title, desc, append_desc, status, priority, type_, parent, block
         fields["staging_sha"] = staging_sha
     if prod_sha is not None:
         fields["prod_sha"] = prod_sha
-    if not fields:
+    if not fields and append_desc is None:
         click.echo("nothing to update", err=True)
         raise SystemExit(1)
     by = resolve_by(by)
-    if fields.get("status") == "blocked":  # TI-120
-        current_on = blocked_on if blocked_on is not None else (tixdb.get_ticket(real_id).get("blocked_on") or "")
-        if not current_on.strip():
-            click.echo("status blocked needs --blocked-on <person or ticket key> (e.g. --blocked-on alice, --blocked-on GEN-3)", err=True)
-            raise SystemExit(1)
-    closing_reason = None
-    if fields.get("status") in tixdb.CLOSED_STATUSES:  # TI-121
-        if not tixdb.list_notes(real_id):
-            if no_note_reason and no_note_reason.strip():
-                closing_reason = no_note_reason.strip()
-            else:
-                click.echo(NOTE_TEMPLATE, err=True)
-                raise SystemExit(1)
+    t = die_on_tix_error(tixdb.update_ticket, real_id, by, append_desc=append_desc, no_note_reason=no_note_reason, **fields)
     if model is not None:  # TI-122
-        _warn_opus_short(model, fields.get("description", tixdb.get_ticket(real_id).get("description") or ""))
-    t = die_on_tix_error(tixdb.update_ticket, real_id, by, **fields)
-    if closing_reason:
-        die_on_tix_error(tixdb.add_note, real_id, f"closed without note: {closing_reason}", by)
+        _warn_opus_short(model, t["description"])
     click.echo(f"updated {t['ticket_key'] or ('#' + str(real_id))}")
-    if fields.get("status") == "in_progress":
-        _model_nudge(t["model"])
-
 
 
 @cli.command()
@@ -784,21 +794,25 @@ def rm(tid):
 
 @cli.command()
 @click.argument("text")
-def search(text):
+@click.option("--all", "show_all", is_flag=True, help="print every match, not just the first 50")
+def search(text, show_all):
     """Full-text search across title, description, tags, project, team, assignee, key, and notes.
     Every word must appear somewhere on the ticket, in any order; case doesn't matter. For an
     exact phrase, put double quotes inside the argument: tix search '"vendor refund"'.
     Prints a short description preview under each match, since the match may be in the
-    description or a note rather than the title -- run `tix show <key>` to read the rest."""
+    description or a note rather than the title -- run `tix show <key>` to read the rest.
+    Prints the first 50 matches, most urgent first, and says how many more there are."""
     rows = tixdb.search_tickets(text)
     if not rows:
         click.echo("no matches")
         return
-    for t in rows:
+    limit = _row_limit(show_all)
+    for t in rows[:limit]:
         click.echo(fmt_row(t))
         snippet = fmt_snippet(t.get("description"))
         if snippet:
             click.echo(f"         {snippet}")
+    _echo_more(len(rows), limit, "`tix search --all` with the same words, or add a word to narrow it")
 
 
 def _story_check(desc):
@@ -866,12 +880,17 @@ def activity(limit, project, team, status, type_, priority, assignee, model):
 @click.argument("assignee", required=False, default=None)
 @click.option("--peek", is_flag=True, help="look without consuming: same set as plain `tix inbox`, but nothing is marked seen and the DB is opened read-only. Prints a count line plus ticket keys.")
 @click.option("--since", "since", type=int, default=None, metavar="ID", help="with --peek: only NOTES with id > ID (can only narrow the set, never go past your own seen-watermark)")
+@click.option("--all", "show_all", is_flag=True, help="print everything unread, with notes in full (plain `tix inbox` shows the 50 oldest and shortens long notes)")
 @click.option("--json", "as_json", is_flag=True, help="with --peek: machine-readable output (note id, ticket key, author, ticket assignee, mentioned, created_at)")
-def inbox(assignee, peek, since, as_json):
+def inbox(assignee, peek, since, show_all, as_json):
     """What changed on your tickets since you last checked — field updates and notes on
     tickets assigned to you, plus any note anywhere that @mentions you by name (e.g.
-    "@ben check this"), all authored by someone else. Reading this marks it seen
+    "@alice check this"), all authored by someone else. Reading this marks it seen
     (doesn't delete anything; the ticket's own history is unaffected).
+
+    Shows the 50 oldest unread items and says how many are left; those stay unread, so run it
+    again for the next 50, or use --all. A changed description is reported by size only: `tix
+    show <KEY>` has the text.
 
     ASSIGNEE defaults to $TIX_AGENT if omitted. Other tix commands print a one-line
     nudge to stderr when your inbox is non-empty (set $TIX_AGENT for that to work) -- only on an
@@ -909,26 +928,35 @@ def inbox(assignee, peek, since, as_json):
         if keys:
             click.echo(" ".join(keys))
         return
-    items = tixdb.get_inbox(who)
+    upto = tixdb.latest_ids()
+    items = tixdb.get_inbox(who, upto=upto)
     if not items:
         click.echo("inbox empty")
-        tixdb.mark_inbox_seen(who)
+        tixdb.mark_inbox_seen(who, upto)
         return
-    for it in items:
+    limit = _row_limit(show_all)
+    for it in items[:limit]:
         who_did = f" ({it['author']})" if it["author"] else ""
+        text = it["text"] if show_all else _clip(it["text"] or "", NOTE_PREVIEW_CHARS)
         if it["kind"] == "event" and it["field"] == "created" and (it["ticket_assignee"] or "").lower() != who.strip().lower():
             click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} new child of {it['parent_key']}{who_did} (watched) — {it['title']}")
         elif it["kind"] == "event" and it["field"] == "created":
             click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} created, assigned to you{who_did} — {it['title']}")
         elif it["kind"] == "event" and it["field"] == "assignee" and (it["new_value"] or "").lower() == who.strip().lower():
             click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} assigned to you{who_did} — {it['title']}")
+        elif it["kind"] == "event" and it["field"] == "description":
+            delta = len(it["new_value"] or "") - len(it["old_value"] or "")
+            size = f"{delta:+d} chars" if delta else "same length"
+            click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} description changed{who_did} ({size})")
         elif it["kind"] == "event":
             click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} {it['field']} changed{who_did}: {it['old_value']} -> {it['new_value']}")
         elif it.get("mentioned"):
-            click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} @mention{who_did}: {it['text']}")
+            click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} @mention{who_did}: {text}")
         else:
-            click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} note{who_did}: {it['text']}")
-    tixdb.mark_inbox_seen(who)
+            click.echo(f"[{fmt_ts(it['ts'])}] {it['ticket_key']:<8} note{who_did}: {text}")
+    left = items[limit:] if limit is not None else []
+    _echo_more(len(items), limit, "`tix inbox` again for the next ones, or `tix inbox --all`")
+    tixdb.mark_inbox_seen(who, upto, left)
 
 
 @cli.command()
@@ -992,7 +1020,7 @@ def _guard_load_patterns(conf_path, fmt, conf_only=False):
     etc. without any signal that happened. Pass --conf-only for the old full-override
     behaviour, for a role that genuinely wants to declare its own complete rule set.
     Prints what's active to stderr either way, since silence is what made this a bug
-    report the first time (found by Ben, TI-59, 2026-08-25)."""
+    report the first time (TI-59)."""
     patterns = list(DEFAULT_WORK_PATTERNS)
     if fmt == "claude-code":
         patterns = patterns + CLAUDE_CODE_EXTRA_PATTERNS

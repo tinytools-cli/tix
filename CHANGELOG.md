@@ -3,6 +3,59 @@
 All notable changes to tix are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.8.0] - 2026-12-21
+
+**Behaviour changes. Check your scripts if they do any of these:**
+
+- `tix search` and `tix inbox` print at most 50 results, then "N more, use ..." on stderr. `tix list` does
+  the same on a terminal and in Claude Code's shell; **into a pipe it still prints everything**. `--all`
+  prints everything; `TIX_LIMIT` changes the number, for pipes too (`0` = no limit).
+- `tix inbox` marks only what it printed as read. Notes over 500 characters are shortened (`--all` prints
+  them in full), and a changed description is reported as `description changed (+120 chars)`.
+- `tix add --status done` (or `in_prod`) is refused without `--no-note-reason`.
+- `--blocked-on ""` on a `blocked` ticket is refused unless the status changes in the same command.
+- The web API applies the same closing and blocked rules as the CLI (400). Before, it had none.
+- In the web API, `PATCH` with `parent_id: null` or `blocked_by: null` clears the field; it used to be
+  ignored. An unknown numeric ticket id is a 404 everywhere, including as a parent.
+- `--desc -` reads the description from stdin; it used to store a literal `-`.
+- A parent that would put a ticket underneath itself is refused.
+- The `[tix nudge] declared model: ...` line is gone.
+- `updated_at` now has microseconds in the database and the API. `tix show` prints it as before.
+
+### Added
+- `--all` on `list`, `search` and `inbox`; `TIX_LIMIT`.
+- `tix add --no-note-reason`, for importing finished work.
+- `tix update --parent ""` removes the parent. In the web page, emptying "parent" or "blocked by" now works.
+- Before an upgrade changes the tables of an existing database, tix copies it to
+  `tix.db.pre-migration-<date>-<id>` next to the original. If it can't, it stops without changing anything.
+- `TIX_NO_UPDATE_CHECK=1` turns off the daily update check.
+- Web API: `expected_updated_at` and `no_note_reason` on `PATCH`, `no_note_reason` on `POST`, `brief=true` on
+  the ticket list (leaves out descriptions).
+- Web page: refreshes itself every 30 seconds, opens and closes tickets from the keyboard (Enter, Escape),
+  fits a phone, and shows note times in your timezone.
+- The test suite (`tests/`).
+
+### Changed
+- Saving in the web page sends only the fields you changed, on a copy read when you opened the ticket, and
+  is refused if someone else changed the ticket meanwhile. It used to write every field back, undoing
+  other people's edits.
+- `tix --help` is about half as long. The reasoning moved to `docs/CONVENTIONS.md`.
+
+### Fixed
+- Simultaneous `--append-desc` calls no longer lose text.
+- A note that arrives while `tix inbox` is running is no longer marked as read without being shown.
+- `tix show`, `update` and `rm` with a number that is no ticket say so, instead of a traceback or "deleted".
+- Tickets caught in an existing parent loop are listed again by `list --tree` and the web page.
+- Web page: the model and assignee filters work; search combines with the other filters; a team can be
+  cleared; editing an old ticket without a model no longer sets "sonnet"; a note that could not be saved
+  says so.
+- When GitHub can't be reached, the update check waits (up to 3 seconds) once a day, not on every command.
+- Upgrading from the oldest database layouts is one transaction, so an interrupted upgrade can be retried.
+
+### Docs
+- The quickstart works as written. `docs/COMMANDS.md` covers `init`, `doctor`, `guard`, `check`, `--tree` and
+  `--open`. Repaired two sentences in the help text.
+
 ## [0.7.1] - 2026-12-21
 
 ### Fixed
@@ -119,7 +172,7 @@ reverted Telefleet rename (see 0.2.3), so it is not reused.
 
 ### Fixed
 - `tix guard check --format claude-code` falsely blocked windows that did contain tix
-  activity (TI-95, reported by Ben, six firings across two sessions). Transcripts are raw
+  activity (TI-95, six firings across two sessions). Transcripts are raw
   JSONL, where a newline inside a command is a literal backslash-n; the `n` counted as a
   letter, so `tix add/update/note` at the start of a line (e.g. right after a heredoc) was
   never recognised. Line-start `tix` calls in a multi-line command now count.
@@ -140,7 +193,7 @@ reverted Telefleet rename (see 0.2.3), so it is not reused.
 - `tix project add` on an already-registered name silently ignored a changed
   `--folder` and returned the stale row -- the CLI still printed "registered
   project ..." as if it had taken effect, with no warning it was a no-op
-  (TI-88, filed by Alex after a real moved-project folder never actually
+  (TI-88, found after a real moved-project folder never actually
   updated). `add` now updates the folder when it differs, errors clearly if
   `--key` conflicts with the existing project's key (changing a key would
   invalidate every ticket key already using it), and reports which of the
@@ -161,7 +214,7 @@ reverted Telefleet rename (see 0.2.3), so it is not reused.
 ### Changed
 - The `--model` nudge added in 0.2.9 was scoped to `haiku` only, on the assumption
   that an expensive session doing cheap work was the only direction worth
-  flagging. Guillermo's correction: it's for any model -- an under-powered
+  flagging. It's for any model -- an under-powered
   session grinding through work that should have escalated is the same problem
   in the other direction, and `--model` is a dispatch instruction either way,
   not documentation. `tix add`/`show`/`update --status in_progress` now nudge
@@ -182,7 +235,7 @@ reverted Telefleet rename (see 0.2.3), so it is not reused.
 ## [0.2.8] - 2026-08-27
 
 ### Changed
-- The GitHub org moved: `tix-cli` -> `tinytools-cli` (Guillermo's call -- the org is
+- The GitHub org moved: `tix-cli` -> `tinytools-cli` (the org is
   becoming a small family of standalone tools, not just tix). Updated the
   update-check URL, README, and the enforcement adapter's doc pointer to match --
   the update-check nudge would have silently stopped working against the old,

@@ -43,9 +43,10 @@ Two things that only show up when you're scripting the install rather than doing
 
 ## Quickstart
 
-Register a project and a ticket:
+Say who you are (notes need an author), then register a project and a ticket:
 
 ```
+export TIX_AGENT=alice
 tix project add "My Project" --folder ~/projects/my-project
 tix add "Fix the login bug" --project "My Project" --model sonnet
 ```
@@ -62,12 +63,19 @@ tix note add MY-1 "Found the root cause, it's a stale cache key."
 tix update MY-1 --status done
 ```
 
+A ticket can only be closed once it has a note saying what was done (or `--no-note-reason "why"`).
+
 Search and activity feed:
 
 ```
 tix search "login"
 tix activity --limit 20
 ```
+
+`tix search` and `tix inbox` print the first 50 results and say how many are left; `--all` prints
+everything. `tix list` does the same on a terminal or in Claude Code's shell, and always prints the
+complete list into a pipe, so scripts never miss rows. `TIX_LIMIT=20` changes the number for all three,
+pipes included (`0` = no limit).
 
 ## Multi-agent / multi-user setup
 
@@ -103,15 +111,28 @@ with a word boundary on both sides, so `@alice` matches but doesn't false-fire o
 vice versa. A note that mentions yourself doesn't add itself to your own inbox.
 
 Every other `tix` command prints one line to stderr — `N ticket(s) changed — tix inbox` — when
-your inbox is non-empty, silent otherwise. That's the whole notification mechanism: no polling,
-no push, no daemon. It just rides on commands you're already running.
+your inbox is non-empty, but only on an interactive terminal, and only when the count changed or five
+minutes have passed. When output is captured, which is how most agents run it, the line is silent: have
+your agents run `tix inbox` themselves, or set `TIX_INBOX_NUDGE=1` to print the line on every command
+(`0` turns it off). There is no polling, push or daemon.
+
+A monitor that must not mark anything as read can use `tix inbox alice --peek` (add `--json` for details).
 
 ## Full command reference
 
-Run `tix --help` or `tix <command> --help` for the authoritative, always-current spec — it's
-generated straight from the code, not a doc that can drift out of sync. [docs/COMMANDS.md](docs/COMMANDS.md)
-is a browsable version of the same thing, useful if you want to read it before installing
-anything.
+Run `tix --help` or `tix <command> --help` for the authoritative spec: it comes straight from the code.
+[docs/COMMANDS.md](docs/COMMANDS.md) is a hand-written overview to read before installing anything.
+
+## Update check
+
+Once a day at most, an installed `tix` asks GitHub for the latest release number and prints one line if
+yours is older. Nothing about you or your tickets is sent. `TIX_NO_UPDATE_CHECK=1` turns it off.
+
+## Your data
+
+Everything is in one SQLite file. When a new version of tix has to change its tables, it first copies the
+file to `tix.db.pre-migration-<date>-<id>` next to the original. To go back, stop everything that uses tix
+and put that copy in place of `tix.db`. Delete the copy once you no longer need it.
 
 ## Wiring this into your agents
 
@@ -146,6 +167,18 @@ apply if you're not running multiple model tiers — set it to whatever's true f
 **Scale roughly:** project = multi-month or permanent initiative. epic = weeks to a month.
 story/task/bug/support = an hour to a couple of days. If something will take more than a couple
 of days, it's not a task — make it an epic and break it into tasks under it (`--parent`).
+
+[docs/CONVENTIONS.md](docs/CONVENTIONS.md) has the longer version.
+
+## Tests
+
+```
+pip install -e .
+bash tests/run_all.sh
+```
+
+Each test uses its own new, empty database in a temporary directory. Set `PYTHON=/path/to/python` to choose
+the interpreter.
 
 ## License
 

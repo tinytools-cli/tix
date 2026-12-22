@@ -1,5 +1,8 @@
+import hashlib
+import heapq
 import os
 import re
+import shutil
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -99,8 +102,26 @@ class TixError(ValueError):
     """Raised for user-facing validation failures (unregistered project/team, etc)."""
 
 
+class NeedsNote(TixError):
+    """Refused: this would close a ticket that has no notes and no reason for that."""
+
+
+class NeedsBlockedOn(TixError):
+    """Refused: this would leave a ticket blocked without saying on whom or what."""
+
+
+class Conflict(TixError):
+    """Refused: the ticket changed since the caller read it."""
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def now_exact():
+    """For tickets.updated_at: fine enough that two edits in one second still differ, so a stale
+    save can be told from a current one."""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
 
 def norm_assignee(name):
@@ -176,25 +197,57 @@ def _check_choices(fields):
             raise TixError(f"invalid {name} '{fields[name]}' (choose from {', '.join(allowed)})")
 
 
-def _migrate_widen_type_check(conn):
-    """Rebuild the table so the `type` CHECK allows 'support' and team/assignee exist.
-    SQLite can't ALTER a CHECK constraint in place, so this rebuilds tickets into a
-    new table with the current schema, copies rows, and swaps it in."""
-    conn.execute("PRAGMA foreign_keys = OFF")
-    create_new = SCHEMA.split(";")[0].replace("CREATE TABLE IF NOT EXISTS tickets", "CREATE TABLE tickets_new")
-    conn.execute(create_new + ";")
-    old_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tickets)")}
-    common = [c for c in ("id", "type", "title", "description", "status", "priority",
-                           "parent_id", "project", "tags", "created_at", "updated_at") if c in old_cols]
-    conn.execute(f"INSERT INTO tickets_new ({', '.join(common)}) SELECT {', '.join(common)} FROM tickets")
-    conn.execute("DROP TABLE tickets")
-    conn.execute("ALTER TABLE tickets_new RENAME TO tickets")
-    conn.execute("PRAGMA foreign_keys = ON")
+def _outdated_tables(conn):
+    """Definitions of the existing tables that predate the current SCHEMA; [] = nothing to upgrade."""
+    old = {r["name"]: r["sql"] for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type='table'")}
+    want = sqlite3.connect(":memory:")
+    try:
+        want.executescript(SCHEMA)
+        names = [r[0] for r in want.execute("SELECT name FROM sqlite_master WHERE type='table'") if r[0] in old]
+
+        def columns(c, table):
+            return {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        return [old[t] for t in names if not columns(want, t) <= columns(conn, t)
+                or (t == "tickets" and "on_staging" not in old[t])]
+    finally:
+        want.close()
+
+
+def _backup_before_migration(conn, outdated):
+    """Copy the database next to itself before its tables are changed. Returns the copy's path.
+
+    The name carries the date and a fingerprint of the outdated tables, and an existing copy is kept: a
+    migration that keeps failing, or several commands starting at once, make one copy, not one each."""
+    fingerprint = hashlib.sha256("\n".join(outdated).encode()).hexdigest()[:8]
+    target = Path(f"{DB_PATH}.pre-migration-{datetime.now(timezone.utc):%Y%m%d}-{fingerprint}")
+    if target.exists():
+        return target
+    partial = Path(f"{target}.{os.getpid()}.partial")
+    try:
+        os.close(os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+        copy = sqlite3.connect(partial)
+        try:
+            conn.backup(copy)
+        finally:
+            copy.close()
+        shutil.copymode(DB_PATH, partial)
+        try:
+            os.link(partial, target)  # unlike a rename, never replaces a copy someone else just made
+        except FileExistsError:
+            pass
+        except OSError:  # no hard links on this filesystem
+            os.replace(partial, target)
+    except (OSError, sqlite3.Error) as e:
+        raise TixError(f"this database needs an upgrade, but the backup before it failed ({e}). "
+                       f"Nothing was changed. Free some space or fix permissions next to {DB_PATH}, then retry.") from e
+    finally:
+        partial.unlink(missing_ok=True)
+    return target
 
 
 def _migrate_release_stages(conn):
     """TI-98: widen the status CHECK to allow on_staging/in_prod and add staging_sha/prod_sha.
-    SQLite can't ALTER a CHECK, so (like the type-check migration) rebuild tickets: new table
+    SQLite can't ALTER a CHECK, so rebuild tickets (this covers every older layout too): new table
     from the current SCHEMA, copy every column both have, swap, recreate indexes. Idempotent --
     skipped once the stored table definition already mentions on_staging. Runs in one
     transaction (BEGIN IMMEDIATE) so a crash leaves the old table intact."""
@@ -293,23 +346,13 @@ def _backfill_registries_and_keys(conn):
 
 def init_db():
     with session() as conn:
+        outdated = _outdated_tables(conn)
+        if outdated:
+            _backup_before_migration(conn, outdated)
         conn.executescript(SCHEMA)
-        cols = {row["name"] for row in conn.execute("PRAGMA table_info(tickets)")}
-        if "project" not in cols:
-            conn.execute("ALTER TABLE tickets ADD COLUMN project TEXT DEFAULT ''")
-            cols.add("project")
-        if "team" not in cols or "assignee" not in cols:
-            _migrate_widen_type_check(conn)
-            cols = {row["name"] for row in conn.execute("PRAGMA table_info(tickets)")}
-        if "ticket_key" not in cols:
-            conn.execute("ALTER TABLE tickets ADD COLUMN ticket_key TEXT")
-        if "model" not in cols:
-            conn.execute("ALTER TABLE tickets ADD COLUMN model TEXT DEFAULT ''")
-        if "blocked_by" not in cols:
-            conn.execute("ALTER TABLE tickets ADD COLUMN blocked_by INTEGER REFERENCES tickets(id)")
         _migrate_release_stages(conn)
-        # TI-101: blocked_on (person or ticket key). Checked AFTER the rebuild migrations above so
-        # it survives them (SCHEMA also carries it for fresh/rebuilt tables); idempotent.
+        # TI-101: blocked_on (person or ticket key). Checked AFTER the rebuild migration above so
+        # it survives it (SCHEMA also carries it for fresh/rebuilt tables); idempotent.
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(tickets)")}
         if "blocked_on" not in cols:
             conn.execute("ALTER TABLE tickets ADD COLUMN blocked_on TEXT DEFAULT ''")
@@ -369,9 +412,8 @@ def add_project(name, folder="", key=None):
     if not folder:
         raise TixError(
             "folder is required — where does this project's context/files/downloads live? "
-            "An absolute path, e.g. /home/you/Projects/my-project. Doesn't need to be a "
-            "codebase; every project gets one, even non-code initiatives. Created if it "
-            "for now this just reserves the location.)"
+            "An absolute path, e.g. /home/you/Projects/my-project. Doesn't need to be a codebase; "
+            "every project gets one. Created if it doesn't exist yet."
         )
     if not os.path.isabs(folder):
         raise TixError(f"folder must be an absolute path, got '{folder}'")
@@ -479,17 +521,52 @@ def list_teams_registry():
 
 
 def resolve_ticket_id(identifier):
-    """Accept either an internal integer id or a ticket_key like 'NS-1'."""
+    """Accept either an internal integer id or a ticket_key like 'NS-1'. None if there is no such ticket."""
     s = str(identifier)
-    if s.isdigit():
-        return int(s)
     with session() as conn:
-        row = conn.execute("SELECT id FROM tickets WHERE ticket_key = ? COLLATE NOCASE", (s,)).fetchone()
+        if re.fullmatch(r"[0-9]{1,18}", s):
+            row = conn.execute("SELECT id FROM tickets WHERE id = ?", (int(s),)).fetchone()
+        else:
+            row = conn.execute("SELECT id FROM tickets WHERE ticket_key = ? COLLATE NOCASE", (s,)).fetchone()
     return row["id"] if row else None
 
 
+def _missing_blocked_on(status, blocked_on):
+    return status == "blocked" and not (blocked_on or "").strip()
+
+
+def _check_blocked(status, blocked_on):
+    if _missing_blocked_on(status, blocked_on):
+        raise NeedsBlockedOn("a blocked ticket must say who or what it is blocked on (blocked_on): "
+                             "a person or a ticket key")
+
+
+NEEDS_NOTE = ("this ticket has no notes: add one saying what was done before closing it, "
+              "or give a reason for closing it without one")
+
+
+def _log_no_note_reason(conn, tid, reason, by, ts):
+    conn.execute("INSERT INTO notes (ticket_id, author, text, created_at) VALUES (?, ?, ?, ?)",
+                 (tid, by, f"closed without note: {reason.strip()}", ts))
+
+
+def _check_parent(conn, tid, parent_id):
+    """A ticket can't sit under itself, directly or further up: every ticket in such a loop would
+    drop out of the tree views."""
+    if parent_id is None:
+        return
+    # UNION (not UNION ALL) also ends the walk if older data already holds a loop higher up
+    if conn.execute(
+        "WITH RECURSIVE up(id) AS (SELECT ? UNION SELECT t.parent_id FROM tickets t JOIN up ON t.id = up.id "
+        "WHERE t.parent_id IS NOT NULL) SELECT 1 FROM up WHERE id = ?", (parent_id, tid)).fetchone():
+        raise TixError("a ticket can't be its own parent" if parent_id == tid else
+                       "that parent is already underneath this ticket, so this would make a loop")
+
+
 def add_ticket(type_, title, description="", status="todo", priority="med", parent_id=None,
-               project="", team="", assignee="", model="", tags="", blocked_by=None, created_at=None, by="", blocked_on=""):
+               project="", team="", assignee="", model="", tags="", blocked_by=None, created_at=None, by="", blocked_on="",
+               no_note_reason=""):
+    """A new ticket has no notes, so adding one already closed needs no_note_reason."""
     if not project:
         raise TixError(
             "project is required. Pick an existing one (tix project list) or register a "
@@ -503,6 +580,10 @@ def add_ticket(type_, title, description="", status="todo", priority="med", pare
     _check_choices({"type": type_, "status": status, "priority": priority})
     assignee = norm_assignee(assignee)
     blocked_on = norm_blocked_on(blocked_on)
+    _check_blocked(status, blocked_on)
+    closing = status in CLOSED_STATUSES
+    if closing and not (no_note_reason or "").strip():
+        raise NeedsNote(NEEDS_NOTE)
     with session(write=True) as conn:
         ticket_key = None
         if project:
@@ -530,10 +611,13 @@ def add_ticket(type_, title, description="", status="todo", priority="med", pare
                 "VALUES (?, 'created', NULL, ?, ?, ?)",
                 (tid, title, by, ts),
             )
+        if closing:
+            _log_no_note_reason(conn, tid, no_note_reason, by, ts)
     return tid
 
 
-def list_tickets(status=None, type_=None, priority=None, parent_id=None, project=None, team=None, assignee=None, model=None, blocked_by=None, blocked_on=None):
+def list_tickets(status=None, type_=None, priority=None, parent_id=None, project=None, team=None, assignee=None, model=None, blocked_by=None, blocked_on=None, search=None):
+    """Filters combine with AND. search: every term must appear somewhere (see _search_where)."""
     with session() as conn:
         q = ("SELECT t.*, p.ticket_key AS parent_key, b.ticket_key AS blocked_by_key FROM tickets t "
              "LEFT JOIN tickets p ON p.id = t.parent_id "
@@ -571,6 +655,11 @@ def list_tickets(status=None, type_=None, priority=None, parent_id=None, project
         if blocked_on:
             q += " AND LOWER(t.blocked_on) = LOWER(?)"
             params.append(norm_blocked_on(blocked_on))
+        if search:
+            conn.create_function("has", 2, lambda value, term: term in (value or "").casefold(), deterministic=True)
+            where, terms = _search_where(search)
+            q += where
+            params += terms
         q += f" ORDER BY {PRIORITY_ORDER}, t.id ASC"
         rows = conn.execute(q, params).fetchall()
     return [dict(r) for r in rows]
@@ -587,8 +676,14 @@ def get_ticket(tid):
     return dict(row) if row else None
 
 
-def update_ticket(tid, by="", **fields):
-    if not fields:
+def update_ticket(tid, by="", append_desc=None, no_note_reason="", expected_updated_at=None, **fields):
+    """Change `fields` on one ticket. Every rule is checked here, inside the write lock, so the CLI
+    and the web API can't differ. The closing and blocked rules refuse a change that would CREATE the
+    problem; a ticket that already had it can still be edited.
+
+    append_desc is added to whatever the description is at that moment. expected_updated_at: refuse
+    (Conflict) if the ticket has changed since the caller read that value."""
+    if not fields and append_desc is None:
         return get_ticket(tid)
     _check_choices(fields)
     if "assignee" in fields:
@@ -596,18 +691,34 @@ def update_ticket(tid, by="", **fields):
     if "blocked_on" in fields:
         fields["blocked_on"] = norm_blocked_on(fields["blocked_on"])
     with session(write=True) as conn:
+        before = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
+        if not before:
+            raise TixError(f"no such ticket 'id={tid}'")
+        if expected_updated_at is not None and before["updated_at"] != expected_updated_at:
+            raise Conflict("this ticket was changed by someone else since you opened it; nothing was saved")
+        if append_desc is not None:
+            current = before["description"] or ""
+            fields["description"] = f"{current}\n\n{append_desc}" if current else append_desc
         # project/model are required-going-forward fields, but plenty of tickets predate them
         # and already sit at ''. Only block an actual CLEAR (had a value, now doesn't) — an
         # already-empty field staying empty in a full-object PATCH (the web UI's save()) is a
         # no-op, not a clear, so just drop it rather than erroring on every legacy-ticket edit.
         for sticky in ("project", "model"):
             if sticky in fields and not fields[sticky]:
-                current = conn.execute(f"SELECT {sticky} FROM tickets WHERE id = ?", (tid,)).fetchone()
-                if current and current[sticky]:
+                if before[sticky]:
                     raise TixError(f"{sticky} can't be cleared — change it to a different {sticky} instead.")
                 del fields[sticky]
         if not fields:
             return get_ticket(tid)
+        if "parent_id" in fields:
+            _check_parent(conn, tid, fields["parent_id"])
+        after = {**dict(before), **fields}
+        if not _missing_blocked_on(before["status"], before["blocked_on"]):
+            _check_blocked(after["status"], after["blocked_on"])
+        closing_unnoted = (after["status"] in CLOSED_STATUSES and before["status"] not in CLOSED_STATUSES
+                           and not conn.execute("SELECT 1 FROM notes WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+        if closing_unnoted and not (no_note_reason or "").strip():
+            raise NeedsNote(NEEDS_NOTE)
         for sha_field in ("staging_sha", "prod_sha"):
             if sha_field in fields:
                 fields[sha_field] = norm_sha(fields[sha_field], sha_field)
@@ -616,8 +727,7 @@ def update_ticket(tid, by="", **fields):
             if not proj:
                 raise TixError(f"no such project '{fields['project']}'. Register it first: tix project add \"{fields['project']}\"")
             fields["project"] = proj["name"]
-            current = conn.execute("SELECT ticket_key FROM tickets WHERE id = ?", (tid,)).fetchone()
-            if current and not current["ticket_key"]:
+            if not before["ticket_key"]:
                 fields["ticket_key"] = f"{proj['key']}-{proj['next_seq']}"
                 conn.execute("UPDATE projects SET next_seq = next_seq + 1 WHERE key = ?", (proj["key"],))
         if fields.get("team"):
@@ -625,19 +735,20 @@ def update_ticket(tid, by="", **fields):
             if not te:
                 raise TixError(f"no such team '{fields['team']}'. Register it first: tix team add \"{fields['team']}\"")
             fields["team"] = te["name"]
-        before = conn.execute("SELECT * FROM tickets WHERE id = ?", (tid,)).fetchone()
-        changed = {k: v for k, v in fields.items() if before and before[k] != v}
-        fields["updated_at"] = now()
+        changed = {k: v for k, v in fields.items() if before[k] != v}
+        fields["updated_at"] = now_exact()
         set_clause = ", ".join(f"{k} = ?" for k in fields)
         params = list(fields.values()) + [tid]
         conn.execute(f"UPDATE tickets SET {set_clause} WHERE id = ?", params)
-        ts = fields["updated_at"]
+        ts = now()
         for field, new_value in changed.items():
             conn.execute(
                 "INSERT INTO ticket_events (ticket_id, field, old_value, new_value, author, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?)",
                 (tid, field, before[field], new_value, by, ts),
             )
+        if closing_unnoted:
+            _log_no_note_reason(conn, tid, no_note_reason, by, ts)
     return get_ticket(tid)
 
 
@@ -663,24 +774,18 @@ def _search_terms(text):
     return list(dict.fromkeys(t.casefold() for t in terms))
 
 
-def search_tickets(text):
-    """Tickets where every term appears somewhere: any order, any mix of fields and notes,
-    case-insensitive, taken literally (no wildcards)."""
-    has = ("(" + " OR ".join(f"has(t.{c}, ?{{n}})" for c in (
-        "title", "description", "tags", "project", "team", "assignee", "ticket_key", "model")) +
-        " OR EXISTS (SELECT 1 FROM notes n WHERE n.ticket_id = t.id AND has(n.text, ?{n})))")
+def _search_where(text):
+    """SQL and parameters for: every term appears somewhere, in any order and any mix of fields and
+    notes, case-insensitive, taken literally (no wildcards). Needs the has() function."""
+    columns = ("title", "description", "tags", "project", "team", "assignee", "ticket_key", "model")
+    one = (" AND (" + " OR ".join(f"has(t.{c}, ?)" for c in columns) +
+           " OR EXISTS (SELECT 1 FROM notes n WHERE n.ticket_id = t.id AND has(n.text, ?)))")
     terms = _search_terms(text)
-    where = " AND ".join(has.format(n=i) for i in range(1, len(terms) + 1)) or "1"
-    with session() as conn:
-        conn.create_function("has", 2, lambda value, term: term in (value or "").casefold(), deterministic=True)
-        rows = conn.execute(
-            "SELECT t.*, p.ticket_key AS parent_key, b.ticket_key AS blocked_by_key FROM tickets t "
-            "LEFT JOIN tickets p ON p.id = t.parent_id "
-            "LEFT JOIN tickets b ON b.id = t.blocked_by "
-            f"WHERE {where} ORDER BY {PRIORITY_ORDER}, t.id ASC",
-            terms,
-        ).fetchall()
-    return [dict(r) for r in rows]
+    return one * len(terms), [t for t in terms for _ in range(len(columns) + 1)]
+
+
+def search_tickets(text):
+    return list_tickets(search=text)
 
 
 def add_note(ticket_id, text, author="", created_at=None, kind="note", decided_by="", channel=""):
@@ -694,7 +799,7 @@ def add_note(ticket_id, text, author="", created_at=None, kind="note", decided_b
             "VALUES (?, ?, ?, ?, ?, ?, ?)",
             (ticket_id, author, text, ts, kind, decided_by, channel),
         )
-        conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (now(), ticket_id))
+        conn.execute("UPDATE tickets SET updated_at = ? WHERE id = ?", (now_exact(), ticket_id))
         nid = cur.lastrowid
     return nid
 
@@ -781,13 +886,21 @@ def _watermark(conn, assignee):
 
 def _mentions(text, name):
     """True if `text` contains an @name mention of `name` as a whole token (not a
-    substring of a longer handle) — e.g. '@ben' matches, '@bencool' doesn't."""
+    substring of a longer handle) — e.g. '@ann' matches, '@annabel' doesn't."""
     if not text or not name:
         return False
     return re.search(rf"(?<!\w)@{re.escape(name)}(?!\w)", text, re.IGNORECASE) is not None
 
 
-def get_inbox(assignee, readonly=False, since_note_id=None):
+def latest_ids():
+    """(newest event id, newest note id). Read this BEFORE get_inbox and pass it as `upto`: anything
+    that arrives in between then stays for the next read instead of being marked seen unshown."""
+    with session() as conn:
+        return tuple(conn.execute("SELECT (SELECT COALESCE(MAX(id), 0) FROM ticket_events), "
+                                  "(SELECT COALESCE(MAX(id), 0) FROM notes)").fetchone())
+
+
+def get_inbox(assignee, readonly=False, since_note_id=None, upto=None):
     """Unseen items for `assignee` since their watermark, excluding entries they
     authored themselves: field updates on tickets assigned to them, plus notes that
     are either on a ticket assigned to them OR @mention them by name anywhere (own
@@ -797,7 +910,11 @@ def get_inbox(assignee, readonly=False, since_note_id=None):
 
     readonly=True uses a mode=ro connection (the `inbox --peek` path). since_note_id=N
     narrows to NOTES with id > N (events dropped: they have their own id space); it can
-    only shrink the set, never widen it past the agent's own watermark."""
+    only shrink the set, never widen it past the agent's own watermark. upto=(event id, note id)
+    leaves out anything newer.
+
+    Oldest first. Events and notes each stay in id order even where a note is backdated, so
+    showing only the first N always leaves a clean remainder for mark_inbox_seen()."""
     with session(readonly=readonly) as conn:
         last_event_id, last_note_id = _watermark(conn, assignee)
         if since_note_id is not None:
@@ -814,9 +931,13 @@ def get_inbox(assignee, readonly=False, since_note_id=None):
             "NULL AS field, NULL AS old_value, NULL AS new_value, n.text, t.assignee AS ticket_assignee, NULL AS parent_key "
             "FROM notes n JOIN tickets t ON t.id = n.ticket_id "
             "WHERE n.id > ? "
-            "ORDER BY ts ASC",
+            "ORDER BY row_id ASC",
             (assignee, assignee, last_event_id, last_note_id),
         ).fetchall()
+    if upto is not None:
+        rows = [r for r in rows if r["row_id"] <= upto[0 if r["kind"] == "event" else 1]]
+    rows = heapq.merge([r for r in rows if r["kind"] == "event"], [r for r in rows if r["kind"] == "note"],
+                       key=lambda r: r["ts"])
     result = []
     for r in rows:
         d = dict(r)
@@ -864,15 +985,18 @@ def count_inbox(assignee):
     return len(get_inbox(assignee))
 
 
-def mark_inbox_seen(assignee):
-    with session() as conn:
-        max_event = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM ticket_events").fetchone()["m"]
-        max_note = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM notes").fetchone()["m"]
+def mark_inbox_seen(assignee, upto, unshown=()):
+    """Mark everything up to `upto` (from latest_ids()) as seen, except the `unshown` rest of a
+    get_inbox() result, which stays for next time. Never moves backwards."""
+    event_id, note_id = (
+        min([it["row_id"] - 1 for it in unshown if it["kind"] == kind] + [newest])
+        for kind, newest in zip(("event", "note"), upto))
+    with session(write=True) as conn:
         conn.execute(
             "INSERT INTO inbox_watermarks (assignee, last_event_id, last_note_id) VALUES (?, ?, ?) "
-            "ON CONFLICT(assignee) DO UPDATE SET last_event_id = excluded.last_event_id, "
-            "last_note_id = excluded.last_note_id",
-            (assignee, max_event, max_note),
+            "ON CONFLICT(assignee) DO UPDATE SET last_event_id = MAX(last_event_id, excluded.last_event_id), "
+            "last_note_id = MAX(last_note_id, excluded.last_note_id)",
+            (assignee, event_id, note_id),
         )
 
 

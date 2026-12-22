@@ -40,8 +40,10 @@ reference). Follow this, don't just know it exists:
   or consequential judgement — and use what you declared.
 - [If more than one agent shares this tix database] **Set `$TIX_AGENT` to your own name** in
   your shell/session startup. Then `tix inbox` shows you what changed on tickets assigned to
-  you, or where someone `@mentioned` you in a note, since you last checked. Every other `tix`
-  command prints a one-line nudge when it's non-empty — check it when you see that.
+  you, or where someone `@mentioned` you in a note, since you last checked. Run it when
+  you start a session and before you finish; nothing reminds you, because the "N ticket(s)
+  changed" line is only printed on an interactive terminal. It shows 50 items at a time and
+  says how many are left.
 ```
 
 ---

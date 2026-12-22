@@ -1,9 +1,26 @@
 # Command reference
 
-This is a browsable copy of what `tix --help` / `tix <command> --help` prints — generated
-from the actual CLI, not written by hand separately, so it's worth re-checking against
-`--help` if you suspect drift after an update. `ASSIGNEE`/`TID` etc. in a `Usage:` line are
-positional arguments; everything else is a flag.
+A hand-written overview. `tix --help` and `tix <command> --help` come from the code and win if the two
+differ. `ASSIGNEE`, `TID` and so on are positional arguments; everything else is a flag.
+
+## Getting started
+
+- `tix init [--project NAME --key KEY]`: create the database and a first project (`General` / `GEN` unless
+  you name one). Safe to run again.
+- `tix doctor`: check the database, its tables, the version and `PATH`. Read-only; exits 1 if a check fails.
+- `tix --version`.
+
+## Environment
+
+| Variable | Meaning |
+|---|---|
+| `TIX_AGENT` | your name: default for `--by`, `--author` and `tix inbox` |
+| `TIX_DB_PATH` | the database file (default `~/.tix/tix.db`) |
+| `TIX_LIMIT` | rows printed by `list`, `search` and `inbox` (default 50; `0` = no limit) |
+| `TIX_INBOX_NUDGE` | `1` = print "N ticket(s) changed" on every command, `0` = never |
+| `TIX_TZ` | timezone for displayed times (then `TZ`, then UTC) |
+| `TIX_NO_UPDATE_CHECK` | `1` = never ask GitHub for the latest version |
+| `TIX_WEB_PORT` | port for `tix-web` (default 8791) |
 
 ## `tix add TITLE`
 
@@ -12,10 +29,10 @@ Add a new ticket.
 | Flag | Notes |
 |---|---|
 | `--type [epic\|story\|task\|bug\|support]` | epic = weeks-to-a-month of work. story/task/bug/support = hours to a couple of days. |
-| `--desc TEXT` | |
+| `--desc TEXT` | lead with a one-line purpose: `tix search` shows the start of it. `-` reads stdin. |
 | `--status [todo\|in_progress\|blocked\|on_staging\|in_prod\|done]` | `on_staging` = built and live on staging, `in_prod` = live in production; `done` is for work that doesn't ship. |
 | `--priority [low\|med\|high\|urgent]` | |
-| `--parent TEXT` | parent ticket key or id (must be an epic) |
+| `--parent TEXT` | parent ticket key or id, usually an epic |
 | `--blocked-by TEXT` | ticket key or id this is stuck behind — a reference only, not enforced |
 | `--blocked-on TEXT` | person or ticket key this waits on (stored case-insensitively; shown as `⏳name` in `list`) |
 | `--project TEXT` | **required** — project name or key, must already be registered (`tix project add`) |
@@ -23,6 +40,7 @@ Add a new ticket.
 | `--assignee TEXT` | |
 | `--model TEXT` | **required** — haiku (triage/extraction) / sonnet (implementation) / opus (design/hard debugging), or a full model id. Decide before starting, use it for the task. |
 | `--tags TEXT` | |
+| `--no-note-reason TEXT` | needed to add a ticket that is already `done` / `in_prod`: why. Logged as a note. |
 | `--created-at TEXT` | backdate the ticket's created/updated time (ISO date or datetime, e.g. `2026-08-15`) — for importing history, not normal use |
 | `--by TEXT` | who's creating this — defaults to `$TIX_AGENT` if set. Used to skip your own entries in your inbox, nothing else. |
 
@@ -32,12 +50,21 @@ description shorter than 200 characters.
 
 ## `tix list`
 
-List tickets, optionally filtered.
+List tickets, optionally filtered, most urgent first.
 
 Flags: `--status`, `--type`, `--priority`, `--parent`, `--blocked-by`, `--project`, `--team`,
 `--assignee`, `--model`, `--blocked-on` — same choices as `add`, all optional, combine as an AND filter.
 Assignee matching is case-insensitive.
 `--blocked-on ''` lists blocked tickets that are missing a reason.
+
+| Flag | Notes |
+|---|---|
+| `--open` | everything except `done` and `in_prod` (ignored if `--status` is given) |
+| `--tree` | nest children under their parent |
+| `--all` | print every match |
+
+On a terminal, or in Claude Code's shell, the first 50 rows are printed and stderr says how many more
+there are. Into a pipe the list is always complete.
 
 ## `tix show TID`
 
@@ -52,13 +79,16 @@ Same flags as `add` (`--title`, `--desc`, `--status`, `--priority`, `--type`, `-
 
 | Flag | Notes |
 |---|---|
+| `--desc TEXT` | REPLACES the description; `-` reads stdin (empty input is refused). |
+| `--parent TEXT` | parent ticket key or id. Pass `""` to clear. A parent that would make a loop is refused. |
 | `--blocked-by TEXT` | ticket key or id this is stuck behind. Pass `""` to clear. |
 | `--blocked-on TEXT` | person or ticket key this waits on. Pass `""` to clear. |
 | `--append-desc TEXT` | append to the description (blank line between) instead of replacing it; `-` reads stdin. |
 | `--staging-sha TEXT` / `--prod-sha TEXT` | commit id (7-40 hex) live on staging / in production. Pass `""` to clear. |
 | `--no-note-reason TEXT` | close a ticket that has no notes: why. Logged as a note. |
 
-Rules: `--status blocked` needs `--blocked-on` (a value already on the ticket counts). `--status done`
+Rules (the web API applies the same ones): `--status blocked` needs `--blocked-on` (a value already on the
+ticket counts), and a blocked ticket's reason can only be cleared together with its status. `--status done`
 or `in_prod` needs at least one note (`tix note add`) or `--no-note-reason`. Declaring `opus` on a
 short description warns.
 
@@ -71,7 +101,12 @@ tickets are marked as blocked by it.
 
 Full-text search across title, description, tags, project, team, assignee, key, and notes.
 Every word must appear somewhere on the ticket, in any order; case doesn't matter. For an exact
-phrase, put double quotes inside the argument: `tix search '"vendor refund"'`.
+phrase, put double quotes inside the argument: `tix search '"vendor refund"'`. Prints the first 50
+matches, most urgent first, and how many more there are; `--all` prints every match.
+
+## `tix check TID`
+
+Warn if a story has no real Acceptance Criteria section. Never blocks.
 
 ## `tix activity`
 
@@ -84,13 +119,23 @@ Flags: `--limit INTEGER` (how many entries to show), plus `--project`, `--team`,
 ## `tix inbox [ASSIGNEE]`
 
 What changed on your tickets since you last checked — field updates and notes on tickets
-assigned to you, plus any note anywhere that `@mentions` you by name (e.g. `"@ben check
+assigned to you, plus any note anywhere that `@mentions` you by name (e.g. `"@alice check
 this"`), all authored by someone else. Reading this marks it seen (doesn't delete anything;
 the ticket's own history is unaffected).
 
-`ASSIGNEE` defaults to `$TIX_AGENT` if omitted. Any other `tix` command prints a one-line
-nudge to stderr when your inbox is non-empty (set `$TIX_AGENT` for that to work). See the
-README's "Multi-agent / multi-user setup" section for the full mechanics.
+`ASSIGNEE` defaults to `$TIX_AGENT` if omitted. Shows the 50 oldest unread items and how many are left;
+those stay unread for the next run. Long notes are shortened, and a changed description is reported by size
+only (`tix show` has the text).
+
+| Flag | Notes |
+|---|---|
+| `--all` | everything unread, notes in full |
+| `--peek` | look without marking anything as seen: a count and the ticket keys |
+| `--since ID` | with `--peek`: only notes with a higher id |
+| `--json` | with `--peek`: machine-readable |
+
+On an interactive terminal, other commands print "N ticket(s) changed" when your inbox isn't empty. See the
+README's "Multi-agent / multi-user setup" section.
 
 ## `tix note add TID TEXT`
 
@@ -157,3 +202,9 @@ ids like `NS-6` stay valid everywhere they're already referenced.
 ## `tix team add NAME` / `tix team list` / `tix teams`
 
 Register and list teams. `tix teams` is a shortcut for `tix team list`.
+
+## `tix guard check`
+
+For harness hooks: did this session do real work without touching tix? Prints JSON and always exits 0. Flags:
+`--transcript`, `--format [claude-code|lines]`, `--conf`, `--conf-only`, `--checkpoint`, `--session`. See
+[ENFORCEMENT.md](ENFORCEMENT.md).

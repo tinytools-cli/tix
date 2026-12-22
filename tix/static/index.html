@@ -36,6 +36,7 @@
   .prio-high { color: var(--yellow); }
   .prio-med { color: var(--text); }
   .prio-low { color: var(--muted); }
+  #tbody tr:focus-visible, .caret:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
   .modal-bg { position: fixed; inset: 0; background: #000a; display: none; align-items: flex-start; justify-content: center; padding: 40px 16px; overflow: auto; }
   .modal-bg.open { display: flex; }
   .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 20px; width: 100%; max-width: 520px; }
@@ -84,6 +85,21 @@
 .epic-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #a970ff; margin-right: 6px; vertical-align: middle; }
 .bug-icon { display: inline-block; width: 6px; height: 6px; background: var(--red); margin-right: 6px; vertical-align: middle; transform: rotate(45deg); }
 .row-child td:first-child { opacity: .75; }
+@media (max-width: 700px) {
+  header, main, .stats { padding-left: 12px; padding-right: 12px; }
+  header select { flex: 1 1 40%; min-width: 0; }
+  .stat-panels { display: none; }
+  /* phone: key, title, status; everything else is in the ticket */
+  #tbl th:nth-child(2), #tbl td:nth-child(2), #tbl th:nth-child(3), #tbl td:nth-child(3),
+  #tbl th:nth-child(4), #tbl td:nth-child(4), #tbl th:nth-child(n+7), #tbl td:nth-child(n+7) { display: none; }
+  #tbl td { padding: 8px 6px; overflow-wrap: anywhere; }
+  #tbl td:first-child, #tbl td:nth-child(6) { white-space: nowrap; }
+  .modal-bg { padding: 8px; }
+  .modal { padding: 14px; }
+  .modal .row { flex-wrap: wrap; }
+  .modal .row .field { flex: 1 1 45%; }
+  input, select, textarea { font-size: 16px; } /* below 16px iOS zooms the page on focus */
+}
 </style>
 </head>
 <body>
@@ -98,7 +114,7 @@
   <select id="f-priority"><option value="">priority: any</option></select>
   <select id="f-model"><option value="">model: any</option></select>
   <select id="f-assignee"><option value="">assignee: any</option></select>
-  <button class="primary" id="new-btn">+ new</button>
+  <button class="primary" id="new-btn" disabled>+ new</button>
 </header>
 
 <section class="stats" id="stats">
@@ -167,6 +183,7 @@
       <div class="field">
         <label>model (required)</label>
         <select id="m-model">
+          <option value="" hidden>-- not set --</option>
           <option value="haiku">haiku</option>
           <option value="sonnet">sonnet</option>
           <option value="opus">opus</option>
@@ -178,7 +195,7 @@
       <input id="m-model-new-value" placeholder="custom model id" />
     </div>
     <div class="row">
-      <div class="field"><label>parent (epic key or id)</label><input id="m-parent" placeholder="e.g. NS-1" /></div>
+      <div class="field"><label>parent (epic key or id; empty = none)</label><input id="m-parent" placeholder="e.g. NS-1" /></div>
       <div class="field"><label>staging commit (sha)</label><input id="m-staging-sha" placeholder="e.g. a1b2c3d" /></div>
       <div class="field"><label>prod commit (sha)</label><input id="m-prod-sha" placeholder="e.g. a1b2c3d" /></div>
       <div class="field"><label>blocked by (ticket key or id)</label><input id="m-blocked-by" placeholder="e.g. NS-3" /></div>
@@ -216,13 +233,20 @@ let META = { types: [], statuses: [], priorities: [] };
 let KNOWN_NAMES = [];
 let editingId = null;
 let editingKey = null;
+let editingTicket = null;   // the ticket as last read from the server
+let baseline = null;        // the form as it was when the dialog opened
 
 async function api(path, opts) {
   const res = await fetch(path, opts);
   if (!res.ok) {
     let msg = await res.text();
-    try { const j = JSON.parse(msg); if (j.detail) msg = j.detail; } catch (e) {}
-    throw new Error(msg);
+    let code;
+    try {
+      const j = JSON.parse(msg);
+      code = j.code;
+      if (j.detail) msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail);
+    } catch (e) {}
+    throw Object.assign(new Error(msg), { code });
   }
   return res.status === 204 ? null : res.json();
 }
@@ -263,20 +287,21 @@ async function loadMeta() {
   fillFilterPreserving('f-type', META.types, 'type: any');
   fillFilterPreserving('f-priority', META.priorities, 'priority: any');
   fillFilterPreserving('f-model', ['haiku', 'sonnet', 'opus'], 'model: any');
-  fillSelect(document.getElementById('m-type'), META.types);
-  fillSelect(document.getElementById('m-status'), META.statuses);
-  fillSelect(document.getElementById('m-priority'), META.priorities);
+  fillFilterPreserving('m-type', META.types);
+  fillFilterPreserving('m-status', META.statuses);
+  fillFilterPreserving('m-priority', META.priorities);
   fillPickerWithNew('m-project', META.projects, '+ New project…');
-  fillPickerWithNew('m-team', META.teams, '+ New team…');
+  fillPickerWithNew('m-team', META.teams, '+ New team…', '-- no team --');
+  document.getElementById('new-btn').disabled = false;
 }
 
-function fillPickerWithNew(selectId, values, newLabel) {
+function fillPickerWithNew(selectId, values, newLabel, noneLabel) {
   const sel = document.getElementById(selectId);
   const cur = sel.value;
   sel.innerHTML = '';
-  if (!values.length) {
+  if (noneLabel || !values.length) {
     const blank = document.createElement('option');
-    blank.value = ''; blank.textContent = '-- select --';
+    blank.value = ''; blank.textContent = noneLabel || '-- select --';
     sel.appendChild(blank);
   }
   for (const v of values) {
@@ -287,10 +312,14 @@ function fillPickerWithNew(selectId, values, newLabel) {
   const newOpt = document.createElement('option');
   newOpt.value = '__new__'; newOpt.textContent = newLabel;
   sel.appendChild(newOpt);
-  if (values.includes(cur)) sel.value = cur;
+  sel.value = cur;  // not in the list: nothing selected, rather than silently the first one
 }
 
+let refreshSeq = 0;
+let lastRendered = null;
+
 async function refresh() {
+  const seq = ++refreshSeq;
   const q = document.getElementById('search').value.trim();
   const project = document.getElementById('f-project').value;
   const team = document.getElementById('f-team').value;
@@ -299,7 +328,7 @@ async function refresh() {
   const priority = document.getElementById('f-priority').value;
   const model = document.getElementById('f-model').value;
   const assignee = document.getElementById('f-assignee').value;
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ brief: 'true' });
   if (q) params.set('q', q);
   if (project) params.set('project', project);
   if (team) params.set('team', team);
@@ -312,7 +341,13 @@ async function refresh() {
   if (unresolved) params.delete('status');
   let rows = await api('/api/tickets?' + params.toString());
   if (unresolved) rows = rows.filter(t => t.status !== 'done' && t.status !== 'in_prod');
+  if (seq !== refreshSeq) return;  // a newer search or filter is already on its way
+  // Nothing new: leave the rows alone, so auto-refresh doesn't take the keyboard focus or selection.
+  const rendered = JSON.stringify([rows, localCollapsed()]);
+  if (rendered === lastRendered) return;
+  lastRendered = rendered;
   const tbody = document.getElementById('tbody');
+  const focusedId = tbody.contains(document.activeElement) ? document.activeElement.closest('tr').dataset.id : null;
   tbody.innerHTML = '';
   document.getElementById('empty').style.display = rows.length ? 'none' : 'block';
 
@@ -329,18 +364,26 @@ async function refresh() {
       roots.push(t);
     }
   }
-  let collapsed;
-  try { collapsed = new Set(JSON.parse(localStorage.getItem('tix-collapsed') || '[]')); }
-  catch (e) { collapsed = new Set(); }
+  const collapsed = new Set(localCollapsed());
+  const done = new Set();
+
+  function markDone(t) {
+    done.add(t.id);
+    for (const c of children.get(t.id) || []) if (!done.has(c.id)) markDone(c);
+  }
 
   function renderRow(t, depth) {
+    if (done.has(t.id)) return;
+    done.add(t.id);
     const kids = children.get(t.id) || [];
     const isCollapsed = collapsed.has(t.ticket_key || t.id);
     const tr = document.createElement('tr');
+    tr.dataset.id = t.id;
+    tr.tabIndex = 0;
     if (t.status === 'blocked') tr.classList.add('row-blocked');
     if (depth) tr.classList.add('row-child');
     const caret = kids.length
-      ? `<span class="caret" title="${kids.length} children">${isCollapsed ? '▸' : '▾'}</span> `
+      ? `<span class="caret" role="button" tabindex="0" aria-expanded="${!isCollapsed}" title="${kids.length} children">${isCollapsed ? '▸' : '▾'}</span> `
       : (depth ? '' : '<span class="caret-spacer"></span> ');
     const indent = depth ? '<span class="tree-indent">└─&nbsp;</span>' : '';
     tr.innerHTML = `
@@ -356,19 +399,38 @@ async function refresh() {
     `;
     const caretEl = tr.querySelector('.caret');
     if (caretEl && kids.length) {
-      caretEl.addEventListener('click', (ev) => {
+      const toggle = (ev) => {
         ev.stopPropagation();
+        ev.preventDefault();
         const key = t.ticket_key || t.id;
         if (collapsed.has(key)) collapsed.delete(key); else collapsed.add(key);
         try { localStorage.setItem('tix-collapsed', JSON.stringify([...collapsed])); } catch (e) {}
         refresh();
-      });
+      };
+      caretEl.addEventListener('click', toggle);
+      caretEl.addEventListener('keydown', (ev) => { if (ev.key === 'Enter' || ev.key === ' ') toggle(ev); });
     }
-    tr.addEventListener('click', () => openModal(t));
+    tr.addEventListener('click', () => openTicket(t.id));
+    tr.addEventListener('keydown', (ev) => { if (ev.key === 'Enter') openTicket(t.id); });
     tbody.appendChild(tr);
-    if (!isCollapsed) for (const c of kids) renderRow(c, depth + 1);
+    if (isCollapsed) kids.forEach(markDone); else for (const c of kids) renderRow(c, depth + 1);
   }
-  for (const r of roots) renderRow(r, 0);
+  // rows after roots: tickets in a parent loop (possible in older data) have no root
+  for (const r of roots.concat(rows)) renderRow(r, 0);
+  if (focusedId) { const again = tbody.querySelector(`tr[data-id="${focusedId}"]`); if (again) again.focus(); }
+}
+
+function localCollapsed() {
+  try { return JSON.parse(localStorage.getItem('tix-collapsed') || '[]'); } catch (e) { return []; }
+}
+
+// The list can be minutes old (and carries no descriptions), so always edit a fresh copy.
+async function openTicket(idOrKey) {
+  try {
+    openModal(await api(`/api/tickets/${encodeURIComponent(idOrKey)}`));
+  } catch (err) {
+    alert('Could not open the ticket: ' + (err.message || err));
+  }
 }
 
 async function loadStats() {
@@ -416,13 +478,14 @@ function escapeHtml(s) {
 
 function openModal(t) {
   editingId = t ? t.id : null;
+  editingTicket = t;
   editingKey = t ? (t.ticket_key || `#${t.id}`) : null;
   document.getElementById('modal-title').textContent = t ? (t.ticket_key || `#${t.id}`) : 'new ticket';
   document.getElementById('m-title').value = t ? t.title : '';
 
   setProjectPicker(t ? (t.project || '') : (document.getElementById('f-project').value || ''));
   setTeamPicker(t ? (t.team || '') : (document.getElementById('f-team').value || ''));
-  setModelPicker(t ? (t.model || '') : '');
+  setModelPicker(t ? (t.model || '') : 'sonnet');
 
   document.getElementById('m-type').value = t ? t.type : 'task';
   updateDescPlaceholder();
@@ -441,14 +504,17 @@ function openModal(t) {
   document.getElementById('m-note-text').value = '';
   document.getElementById('notes-list').innerHTML = '';
   if (t) loadNotes(t.id);
+  baseline = formValues();
   document.getElementById('modal-bg').classList.add('open');
+  // not on a phone, where focusing a field opens the keyboard over the dialog
+  if (!matchMedia('(max-width: 700px)').matches) document.getElementById('m-title').focus();
 }
 
 function setProjectPicker(value) {
   const sel = document.getElementById('m-project');
   const hasOption = Array.from(sel.options).some(o => o.value === value);
   sel.value = (value && hasOption) ? value : (value ? '__new__' : '');
-  if (sel.value === '__new__' && value) document.getElementById('m-project-new-name').value = value;
+  document.getElementById('m-project-new-name').value = sel.value === '__new__' ? value : '';
   toggleNewProject();
 }
 
@@ -456,15 +522,15 @@ function setTeamPicker(value) {
   const sel = document.getElementById('m-team');
   const hasOption = Array.from(sel.options).some(o => o.value === value);
   sel.value = (value && hasOption) ? value : (value ? '__new__' : '');
-  if (sel.value === '__new__' && value) document.getElementById('m-team-new-name').value = value;
+  document.getElementById('m-team-new-name').value = sel.value === '__new__' ? value : '';
   toggleNewTeam();
 }
 
 function setModelPicker(value) {
   const sel = document.getElementById('m-model');
   const known = ['haiku', 'sonnet', 'opus'];
-  sel.value = known.includes(value) ? value : (value ? '__other__' : 'sonnet');
-  if (sel.value === '__other__' && value) document.getElementById('m-model-new-value').value = value;
+  sel.value = known.includes(value) ? value : (value ? '__other__' : '');
+  document.getElementById('m-model-new-value').value = sel.value === '__other__' ? value : '';
   toggleNewModel();
 }
 
@@ -544,19 +610,31 @@ function showTemplateMenu() {
 }
 
 async function loadNotes(ticketId) {
-  const notes = await api(`/api/tickets/${ticketId}/notes`);
   const list = document.getElementById('notes-list');
+  let notes;
+  try {
+    notes = await api(`/api/tickets/${ticketId}/notes`);
+  } catch (err) {
+    list.innerHTML = `<div class="note-empty">could not load notes: ${escapeHtml(err.message || String(err))}</div>`;
+    return;
+  }
+  if (ticketId !== editingId) return;  // another ticket was opened meanwhile
   if (!notes.length) {
     list.innerHTML = '<div class="note-empty">no notes yet</div>';
     return;
   }
   list.innerHTML = notes.map(n => `
     <div class="note">
-      <div class="meta">${escapeHtml(n.created_at)}${n.author ? ' — ' + escapeHtml(n.author) : ''}</div>
+      <div class="meta">${escapeHtml(localTime(n.created_at))}${n.author ? ' — ' + escapeHtml(n.author) : ''}</div>
       <div>${escapeHtml(n.text)}</div>
     </div>
   `).join('');
   list.scrollTop = list.scrollHeight;
+}
+
+function localTime(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? String(iso) : d.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' });
 }
 
 function getWebAuthor() {
@@ -604,117 +682,135 @@ async function addNote() {
   if (!text || !editingId) return;
   const author = getWebAuthor();
   if (!author) { alert('A note needs an author — cancelled.'); return; }
-  await api(`/api/tickets/${editingId}/notes`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ text, author }),
-  });
+  const id = editingId;
+  try {
+    await api(`/api/tickets/${id}/notes`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text, author }),
+    });
+  } catch (err) {
+    alert('The note was not added: ' + (err.message || err));
+    return;
+  }
   document.getElementById('m-note-text').value = '';
-  loadNotes(editingId);
+  loadNotes(id);
+  // Our own note moved updated_at. Take the new value, so the next save isn't refused as stale --
+  // unless something else changed too, in which case it should be.
+  try {
+    const fresh = await api(`/api/tickets/${id}`);
+    const onlyTime = Object.keys(fresh).every(k => k === 'updated_at' || fresh[k] === editingTicket[k]);
+    if (id === editingId && onlyTime) editingTicket = fresh;
+  } catch (e) {}
 }
 
 function closeModal() {
   document.getElementById('modal-bg').classList.remove('open');
   editingId = null;
+  const row = editingTicket && document.querySelector(`#tbody tr[data-id="${editingTicket.id}"]`);
+  editingTicket = null;
+  if (row) row.focus();
 }
 
-async function resolveProjectValue() {
-  const sel = document.getElementById('m-project');
-  if (sel.value !== '__new__') return sel.value;
-  const name = document.getElementById('m-project-new-name').value.trim();
+function closeUnlessUnsaved() {
+  const dirty = Object.keys(changedFields()).length || document.getElementById('m-note-text').value.trim();
+  if (!dirty || confirm('Close without saving your changes?')) closeModal();
+}
+
+// The dialog as an API payload. Read once on open and again on save: only the difference is sent.
+function formValues() {
+  const val = id => document.getElementById(id).value;
+  const picked = (id, newValue, newId) => val(id) === newValue ? val(newId).trim() : val(id);
+  return {
+    title: val('m-title').trim(),
+    project: picked('m-project', '__new__', 'm-project-new-name'),
+    team: picked('m-team', '__new__', 'm-team-new-name'),
+    type: val('m-type'),
+    status: val('m-status'),
+    priority: val('m-priority'),
+    assignee: val('m-assignee').trim(),
+    model: picked('m-model', '__other__', 'm-model-new-value'),
+    parent_id: val('m-parent').trim() || null,
+    blocked_by: val('m-blocked-by').trim() || null,
+    blocked_on: val('m-blocked-on').trim(),
+    tags: val('m-tags').trim(),
+    staging_sha: val('m-staging-sha').trim(),
+    prod_sha: val('m-prod-sha').trim(),
+    description: val('m-desc'),
+  };
+}
+
+function changedFields() {
+  const now = formValues();
+  return Object.fromEntries(Object.entries(now).filter(([k, v]) => v !== baseline[k]));
+}
+
+async function registerNewProject(name) {
   const key = document.getElementById('m-project-new-key').value.trim();
   const folder = document.getElementById('m-project-new-folder').value.trim();
   if (!name || !folder) throw new Error('new project needs at least a name and a folder');
-  const body = { name, folder };
-  if (key) body.key = key;
-  await api('/api/projects', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body) });
-  return name;
+  await postJson('/api/projects', key ? { name, folder, key } : { name, folder });
 }
 
-async function resolveTeamValue() {
-  const sel = document.getElementById('m-team');
-  if (sel.value !== '__new__') return sel.value;
-  const name = document.getElementById('m-team-new-name').value.trim();
-  if (!name) return '';
-  await api('/api/teams', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name }) });
-  return name;
+async function registerNewTeam(name) {
+  if (!name) throw new Error('new team needs a name');
+  await postJson('/api/teams', { name });
 }
 
-function resolveModelValue() {
-  const sel = document.getElementById('m-model');
-  if (sel.value !== '__other__') return sel.value;
-  return document.getElementById('m-model-new-value').value.trim();
+function postJson(path, body, method = 'POST') {
+  return api(path, { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
 }
 
 async function save() {
-  const title = document.getElementById('m-title').value.trim();
-  if (!title) { alert('title is required'); return; }
-
-  let project, team, model;
-  try {
-    project = await resolveProjectValue();
-    team = await resolveTeamValue();
-    model = resolveModelValue();
-  } catch (err) {
-    alert('Error: ' + (err.message || err));
-    return;
-  }
-
+  const values = formValues();
+  if (!values.title) { alert('title is required'); return; }
   if (!editingId) {
     // only enforced on brand-new tickets — editing a ticket that predates these
     // fields shouldn't be blocked just because it doesn't have one yet.
-    if (!project) { alert('project is required'); return; }
-    if (!model) { alert('model is required'); return; }
+    if (!values.project) { alert('project is required'); return; }
+    if (!values.model) { alert('model is required'); return; }
   }
-
-  const payload = {
-    title,
-    project,
-    team,
-    type: document.getElementById('m-type').value,
-    status: document.getElementById('m-status').value,
-    priority: document.getElementById('m-priority').value,
-    assignee: document.getElementById('m-assignee').value.trim(),
-    model,
-    parent_id: document.getElementById('m-parent').value.trim() || null,
-    blocked_by: document.getElementById('m-blocked-by').value.trim() || null,
-    blocked_on: document.getElementById('m-blocked-on').value.trim(),
-    tags: document.getElementById('m-tags').value.trim(),
-    staging_sha: document.getElementById('m-staging-sha').value.trim(),
-    prod_sha: document.getElementById('m-prod-sha').value.trim(),
-    description: document.getElementById('m-desc').value,
-  };
-  await trySave(payload);
-}
-
-async function trySave(payload) {
+  const payload = editingId ? changedFields() : values;
+  if (!Object.keys(payload).length) { closeModal(); return; }
   try {
-    if (editingId) {
-      await api(`/api/tickets/${editingId}`, { method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
-    } else {
-      await api('/api/tickets', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
-    }
+    if ('project' in payload && document.getElementById('m-project').value === '__new__') await registerNewProject(payload.project);
+    if ('team' in payload && document.getElementById('m-team').value === '__new__') await registerNewTeam(payload.team);
+    await send(payload);
   } catch (err) {
-    const msg = err.message || String(err);
-    const projMatch = msg.match(/no such project '([^']+)'/);
-    const teamMatch = msg.match(/no such team '([^']+)'/);
-    if (projMatch) {
-      const folder = prompt(`Project "${projMatch[1]}" isn't registered yet. Absolute folder path for its context/files (created if missing):`);
-      if (folder) {
-        await api('/api/projects', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name: projMatch[1], folder }) });
-        return trySave(payload);
-      }
+    if (err.code === 'cancelled') return;
+    if (err.code === 'conflict') {
+      if (confirm('Someone else changed this ticket while you had it open, so nothing was saved.\n\n' +
+                  'OK: load the latest version (your unsaved edits here are lost).\n' +
+                  'Cancel: keep this dialog open, to copy your text first.')) openTicket(editingId);
+      return;
     }
-    if (teamMatch && confirm(`Team "${teamMatch[1]}" isn't registered yet. Register it and continue?`)) {
-      await api('/api/teams', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ name: teamMatch[1] }) });
-      return trySave(payload);
-    }
-    alert('Error: ' + msg);
+    alert('Error: ' + (err.message || err));
     return;
   }
   closeModal();
-  await loadMeta();
-  refresh();
-  loadStats();
+  reload();
+}
+
+async function send(payload) {
+  const put = body => editingId
+    ? postJson(`/api/tickets/${editingId}`, { ...body, expected_updated_at: editingTicket.updated_at }, 'PATCH')
+    : postJson('/api/tickets', body);
+  try {
+    return await put(payload);
+  } catch (err) {
+    if (err.code !== 'needs_note') throw err;
+    const reason = (prompt('This ticket has no notes. Cancel and add one saying what was done, or give a reason for closing it without one:') || '').trim();
+    if (!reason) throw Object.assign(new Error('not saved'), { code: 'cancelled' });
+    return put({ ...payload, no_note_reason: reason });
+  }
+}
+
+async function reload() {
+  try {
+    await loadMeta();
+    await Promise.all([refresh(), loadStats()]);
+  } catch (e) {
+    console.warn('tix: refresh failed', e);
+  }
 }
 
 async function del() {
@@ -727,8 +823,7 @@ async function del() {
     return;
   }
   closeModal();
-  refresh();
-  loadStats();
+  reload();
 }
 
 document.getElementById('new-btn').addEventListener('click', () => openModal(null));
@@ -747,13 +842,21 @@ document.getElementById('m-desc').addEventListener('blur', () => { setTimeout(hi
 document.getElementById('m-note-text').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); hideMentionMenu(); addNote(); } });
 document.getElementById('m-note-text').addEventListener('input', handleMentionInput);
 document.getElementById('m-note-text').addEventListener('blur', () => { setTimeout(hideMentionMenu, 150); });
-document.getElementById('modal-bg').addEventListener('click', (e) => { if (e.target.id === 'modal-bg') closeModal(); });
+document.getElementById('modal-bg').addEventListener('click', (e) => { if (e.target.id === 'modal-bg') closeUnlessUnsaved(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || !dialogOpen()) return;
+  const menus = ['desc-template-menu', 'mention-menu'].map(id => document.getElementById(id));
+  if (menus.some(m => m.style.display !== 'none')) { hideTemplateMenu(); hideMentionMenu(); return; }
+  closeUnlessUnsaved();
+});
 document.getElementById('search').addEventListener('input', debounce(refresh, 250));
 document.getElementById('f-project').addEventListener('change', refresh);
 document.getElementById('f-team').addEventListener('change', refresh);
 document.getElementById('f-status').addEventListener('change', refresh);
 document.getElementById('f-type').addEventListener('change', refresh);
 document.getElementById('f-priority').addEventListener('change', refresh);
+document.getElementById('f-model').addEventListener('change', refresh);
+document.getElementById('f-assignee').addEventListener('change', () => { refresh(); loadStats(); });
 
 for (const card of document.querySelectorAll('.stat-card[data-status]')) {
   card.addEventListener('click', () => {
@@ -776,19 +879,19 @@ function debounce(fn, ms) {
   return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
 }
 
-loadMeta().then(refresh).then(openTicketFromUrl);
-loadStats();
+function dialogOpen() {
+  return document.getElementById('modal-bg').classList.contains('open');
+}
+
+reload().then(openTicketFromUrl);
 updateActiveCard();
+// Other people and agents write to the same tickets.
+setInterval(() => { if (!document.hidden && !dialogOpen()) reload(); }, 30000);
 
 async function openTicketFromUrl() {
-  // Deep link for other tools to point at a specific ticket, e.g. dox's
-  // auto-linked ticket-key mentions -- ?ticket=TI-59 opens that ticket's modal.
+  // Deep link for other tools to point at a specific ticket: ?ticket=WEB-59 opens it.
   const key = new URLSearchParams(location.search).get('ticket');
-  if (!key) return;
-  try {
-    const res = await fetch(`/api/tickets/${encodeURIComponent(key)}`);
-    if (res.ok) openModal(await res.json());
-  } catch (e) {}
+  if (key) await openTicket(key);
 }
 
 </script>

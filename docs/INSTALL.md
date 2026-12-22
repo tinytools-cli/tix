@@ -3,7 +3,7 @@
 Requires Python 3.10+ and [pipx](https://pipx.pypa.io/). Pin a release tag so installs are repeatable:
 
 ```
-pipx install git+https://github.com/tinytools-cli/tix@v0.6.0
+pipx install git+https://github.com/tinytools-cli/tix@v0.8.0
 tix init
 tix doctor
 ```
@@ -37,3 +37,6 @@ Run `loginctl enable-linger $USER` if it should keep running after you log out.
 pipx install --force git+https://github.com/tinytools-cli/tix@vX.Y.Z
 tix doctor
 ```
+
+If the new version has to change the database, it first copies it to `tix.db.pre-migration-<date>-<id>` in
+the same folder. If that copy can't be made (disk full, no permission), tix stops and changes nothing.

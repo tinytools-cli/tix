@@ -1,5 +1,6 @@
 venv/
-tix.db
+# the * also covers the copies tix makes before upgrading a database
+tix.db*
 __pycache__/
 *.pyc
 build/

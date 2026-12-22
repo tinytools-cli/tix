@@ -53,6 +53,15 @@ assert len(rows(out)) == 50 and "19 more, use `tix search --all`" in err, (len(r
 assert len(rows(ok(sb, "search", "--all", "bulk"))) == 69
 assert run(sb, "search", "bulk 68")[2] == ""
 
+# the limit never drops open work in favour of closed tickets
+for i in range(60):
+    db.add_ticket("support", f"crowd old {i}", project="TT", model="haiku", priority="urgent", status="done", no_note_reason="seed")
+db.add_ticket("support", "crowd still open", project="TT", model="haiku", priority="urgent")
+for got, _ in (shell("list", CLAUDECODE="1"), shell("list", "--tree", CLAUDECODE="1")):
+    assert len(got) == 50 and any("crowd still open" in r for r in got), got[-3:]
+got = rows(ok(sb, "search", "crowd"))
+assert len(got) == 50 and any("crowd still open" in r for r in got), got[-3:]
+
 # inbox: 50 oldest, the rest stays unread; nothing skipped, nothing repeated
 ok(sb, "inbox", "alice")
 tid = db.resolve_ticket_id(k)

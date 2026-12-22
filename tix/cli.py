@@ -194,6 +194,18 @@ def _row_limit(show_all, parsed_by_scripts=False):
     return DEFAULT_LIMIT
 
 
+def _keep(rows, limit):
+    """Which rows survive the limit: every open ticket before any closed one, and the most recently
+    updated of the closed ones. The order they print in does not change."""
+    if limit is None or len(rows) <= limit:
+        return rows
+    open_ = [t for t in rows if t["status"] not in tixdb.CLOSED_STATUSES]
+    closed = sorted((t for t in rows if t["status"] in tixdb.CLOSED_STATUSES),
+                    key=lambda t: t["updated_at"], reverse=True)
+    kept = {t["id"] for t in (open_ + closed)[:limit]}
+    return [t for t in rows if t["id"] in kept]
+
+
 def _echo_more(total, limit, hint):
     """The "there is more" line. On stderr, so it can never be read as a row."""
     if limit is not None and total > limit:
@@ -438,7 +450,7 @@ def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, pr
 @click.option("--model", default=None)
 @click.option("--tree", is_flag=True, help="nest children under their parent (indented). A child whose parent is filtered out of this listing shows at top level.")
 @click.option("--open", "open_", is_flag=True, help="only open tickets (everything but done and in_prod; on_staging counts as open, it is waiting for prod). Shortcut for the common view; ignored if --status is given.")
-@click.option("--all", "show_all", is_flag=True, help="print every match. Without it a terminal (or an agent's shell) gets the first 50; output piped to another program is always complete.")
+@click.option("--all", "show_all", is_flag=True, help="print every match. Without it a terminal (or an agent's shell) gets 50, open tickets first; output piped to another program is always complete.")
 def list_cmd(status, type_, priority, parent, blocked_by, blocked_on, project, team, assignee, model, tree, open_, show_all):
     """List tickets, optionally filtered. Most urgent first."""
     parent_id = resolve_tid(parent) if parent else None
@@ -452,11 +464,11 @@ def list_cmd(status, type_, priority, parent, blocked_by, blocked_on, project, t
     if not rows:
         click.echo("no tickets")
         return
-    lines = [fmt_row(t) for t in rows] if not tree else _tree_lines(rows)
     limit = _row_limit(show_all, parsed_by_scripts=True)
-    for line in lines[:limit]:
+    shown = _keep(rows, limit)
+    for line in ([fmt_row(t) for t in shown] if not tree else _tree_lines(shown)):
         click.echo(line)
-    _echo_more(len(lines), limit, "`tix list --all` with the same filters, or narrow them (--open, --project, --assignee)")
+    _echo_more(len(rows), limit, "`tix list --all` with the same filters, or narrow them (--open, --project, --assignee)")
 
 
 def _tree_lines(rows):
@@ -794,20 +806,20 @@ def rm(tid):
 
 @cli.command()
 @click.argument("text")
-@click.option("--all", "show_all", is_flag=True, help="print every match, not just the first 50")
+@click.option("--all", "show_all", is_flag=True, help="print every match, not just 50")
 def search(text, show_all):
     """Full-text search across title, description, tags, project, team, assignee, key, and notes.
     Every word must appear somewhere on the ticket, in any order; case doesn't matter. For an
     exact phrase, put double quotes inside the argument: tix search '"vendor refund"'.
     Prints a short description preview under each match, since the match may be in the
     description or a note rather than the title -- run `tix show <key>` to read the rest.
-    Prints the first 50 matches, most urgent first, and says how many more there are."""
+    Prints 50 matches, open tickets first, and says how many more there are."""
     rows = tixdb.search_tickets(text)
     if not rows:
         click.echo("no matches")
         return
     limit = _row_limit(show_all)
-    for t in rows[:limit]:
+    for t in _keep(rows, limit):
         click.echo(fmt_row(t))
         snippet = fmt_snippet(t.get("description"))
         if snippet:

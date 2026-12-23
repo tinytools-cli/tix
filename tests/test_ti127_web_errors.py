@@ -2,20 +2,20 @@
 Runs the real server on a spare port; every write check comes from a separate process."""
 import subprocess
 import time
-from helpers import PY, Server, make_sandbox, run, seed
+from helpers import CRITERIA, PY, Server, make_sandbox, run, seed
 
 sb = make_sandbox()
 epic = seed(sb)
-rc, out, err = run(sb, "add", "child", "--project", "TT", "--model", "haiku", "--parent", epic, "--type", "support")
+rc, out, err = run(sb, "add", "child", "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--parent", epic, "--type", "support")
 assert rc == 0, err
 child = out.split()[1]
-rc, out, err = run(sb, "add", "waits", "--project", "TT", "--model", "haiku", "--blocked-by", child, "--type", "support")
+rc, out, err = run(sb, "add", "waits", "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--blocked-by", child, "--type", "support")
 assert rc == 0, err
 waits = out.split()[1]
 
 PROBE = ("import sqlite3,sys; c=sqlite3.connect(sys.argv[1], timeout=1, isolation_level=None); "
          "c.execute('BEGIN IMMEDIATE'); c.execute('ROLLBACK')")
-NEW = {"title": "x", "project": "TT", "model": "haiku"}
+NEW = {"title": "x", "project": "TT", "model": "haiku", "description": CRITERIA}
 # (method, path, body, expected status, text the reason must contain)
 CASES = [
     ("DELETE", f"/api/tickets/{epic}", None, 409, child),

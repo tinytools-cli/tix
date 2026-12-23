@@ -3,6 +3,22 @@
 All notable changes to tix are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.10.0] - 2026-12-22
+
+**Behaviour change. Check your scripts before upgrading:**
+
+- **A new ticket without acceptance criteria is refused**, for every ticket type, by `tix add`, the web page
+  and `POST /api/tickets`. It was a warning, for story/task/bug only. The description needs an
+  `## Acceptance Criteria` section or a line starting `Done when: ...`; an empty section or the unfilled
+  template does not count. Editing existing tickets is unaffected.
+- Scripts that create tickets must add criteria to the description, or pass `--no-criteria-reason "why"`
+  (API: `no_criteria_reason`).
+
+### Added
+- `--no-criteria-reason`: creates the ticket anyway and logs the reason on it. The entry does not count as the
+  note needed to close the ticket.
+- The web page's description templates include an `## Acceptance Criteria` section.
+
 ## [0.9.0] - 2026-12-22
 
 **Behaviour changes. Check your setup if any of these apply:**

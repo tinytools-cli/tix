@@ -1,6 +1,6 @@
 """TI-128: parent loops, clearing links, unknown numeric ids, '-' as stdin, closing/blocked rules."""
 import sqlite3
-from helpers import add, field, load, make_sandbox, ok, run, seed
+from helpers import CRITERIA, add, field, load, make_sandbox, ok, run, seed
 
 sb = make_sandbox()
 a = seed(sb)
@@ -50,13 +50,13 @@ for args in (("show",), ("rm",), ("update", "--title", "t"), ("note", "add", "te
 body = "line `one` $5\nline two"
 ok(sb, "update", a, "--desc", "-", stdin=body + "\n")
 assert f"description: {body}\nstatus:" in ok(sb, "show", a)
-key = ok(sb, "add", "from stdin", "--project", "TT", "--model", "haiku", "--desc", "-", stdin=body).split()[1]
-assert f"description: {body}\nstatus:" in ok(sb, "show", key)
+key = ok(sb, "add", "from stdin", "--project", "TT", "--model", "haiku", "--desc", "-", stdin=body + "\n" + CRITERIA).split()[1]
+assert f"description: {body}\n{CRITERIA}\nstatus:" in ok(sb, "show", key)
 refused("update", a, "--desc", "-", says="empty", stdin="")
 assert body in ok(sb, "show", a), "empty stdin must not blank the description"
 
 # 2.6 closing and blocked rules
-base = ("--project", "TT", "--model", "haiku", "--type", "support")
+base = ("--project", "TT", "--model", "haiku", "--type", "support", "--desc", CRITERIA)
 for status in ("done", "in_prod"):
     refused("add", "x", *base, "--status", status, says="--no-note-reason")
 key = ok(sb, "add", "imported", *base, "--status", "done", "--no-note-reason", "history import").split()[1]
@@ -74,8 +74,8 @@ tid = db.resolve_ticket_id(key)
 for call, error in (
     (lambda: db.update_ticket(tid, status="done"), db.NeedsNote),
     (lambda: db.update_ticket(tid, status="blocked"), db.NeedsBlockedOn),
-    (lambda: db.add_ticket("task", "t", status="done", project="TT", model="haiku"), db.NeedsNote),
-    (lambda: db.add_ticket("task", "t", status="blocked", project="TT", model="haiku"), db.NeedsBlockedOn),
+    (lambda: db.add_ticket("task", "t", status="done", project="TT", model="haiku", description=CRITERIA), db.NeedsNote),
+    (lambda: db.add_ticket("task", "t", status="blocked", project="TT", model="haiku", description=CRITERIA), db.NeedsBlockedOn),
     (lambda: db.update_ticket(999999, title="t"), db.TixError),
 ):
     try:

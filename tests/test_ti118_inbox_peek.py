@@ -1,7 +1,7 @@
 """TI-118: `tix inbox --peek [--since ID] [--json]` -- same set as inbox, consumes nothing."""
 import json
 import sqlite3
-from helpers import load, make_sandbox, run, seed
+from helpers import CRITERIA, load, make_sandbox, run, seed
 
 sb = make_sandbox()
 k = seed(sb)  # assigned to Alice
@@ -20,7 +20,7 @@ def note(key, text, by):
 note(k, "plain note from bob", "bob")
 note(k, "my own note", "alice")           # own: excluded
 note(k, "hey @alice and @bob look", "carol")
-t2 = run(sb, "add", "other", "--project", "TT", "--model", "haiku", "--assignee", "Dave", "--by", "tester")[1].split()[1]
+t2 = run(sb, "add", "other", "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--assignee", "Dave", "--by", "tester")[1].split()[1]
 note(t2, "ping @alice on dave's ticket", "bob")  # mention on someone else's ticket
 
 before = wm()

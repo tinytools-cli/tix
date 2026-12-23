@@ -27,10 +27,6 @@ UPDATE_CACHE = Path.home() / ".tix" / "update-check.json"
 
 # TI-122: warn (never block) when opus is declared on a ticket whose description is shorter than this.
 OPUS_SHORT_DESC_CHARS = 200
-# TI-112: story/task/bug without an Acceptance Criteria section / done-when line. Warning only for now;
-# flip to True to make `tix add` reject instead.
-AC_MISSING_IS_ERROR = False
-AC_CHECKED_TYPES = ("story", "task", "bug")
 # TI-121: shown when closing a ticket that has no notes.
 NOTE_TEMPLATE = """\
 cannot close a ticket with no note. Add one first (tix note add <KEY> "..."), covering:
@@ -315,12 +311,6 @@ def _warn_opus_short(model, desc):
         click.echo("warning: opus declared on a short ticket: confirm it needs design/debug judgement", err=True)
 
 
-def _has_acceptance(desc):
-    """TI-112: an '## Acceptance Criteria' header or a 'done when' / 'done-when' line."""
-    return bool(re.search(r"^\s*##\s+Acceptance Criteria\b|^[\s>*_-]*done[- ]when\b", desc or "",
-                          re.IGNORECASE | re.MULTILINE))
-
-
 def resolve_tid(identifier):
     tid = tixdb.resolve_ticket_id(identifier)
     if tid is None:
@@ -337,6 +327,9 @@ def die_on_tix_error(fn, *args, **kwargs):
         return fn(*args, **kwargs)
     except tixdb.NeedsNote:
         click.echo(NOTE_TEMPLATE, err=True)
+        raise SystemExit(1)
+    except tixdb.NeedsCriteria as e:
+        click.echo(f'{e}\nAn automated creator that cannot write any: --no-criteria-reason "<why>" (logged on the ticket).', err=True)
         raise SystemExit(1)
     except tixdb.NeedsBlockedOn:
         click.echo("status blocked needs --blocked-on <person or ticket key> (e.g. --blocked-on alice, --blocked-on NS-3)", err=True)
@@ -362,7 +355,7 @@ def cli(ctx):
     \b
     Typical use:
       tix search "words"                 look for earlier work first
-      tix add "title" --project WEB --model sonnet --assignee alice --desc "why; done when: ..."
+      tix add "title" --project WEB --model sonnet --assignee alice --desc $'why\\nDone when: ...'
       tix update WEB-1 --status in_progress
       tix note add WEB-1 "what was done, where, what was found"
       tix update WEB-1 --status done     needs a note first
@@ -370,6 +363,8 @@ def cli(ctx):
 
     \b
     Rules the commands enforce:
+      add needs acceptance criteria in --desc ('## Acceptance Criteria' section or a
+        'Done when: ...' line), or --no-criteria-reason "why"
       --project and --model are required on add. Register a project once:
         tix project add "Website" --key WEB --folder /absolute/path
       status blocked needs --blocked-on <person or ticket key>
@@ -421,24 +416,25 @@ def cli(ctx):
 @click.option("--model", required=True, help="required — haiku (triage/extraction) / sonnet (implementation) / opus (design/hard debugging), or a full model id. Decide before starting, use it for the task.")
 @click.option("--tags", default="")
 @click.option("--no-note-reason", "no_note_reason", default="", help="needed with --status done/in_prod: a new ticket has no notes, so say why it starts closed. Logged as a note.")
+@click.option("--no-criteria-reason", "no_criteria_reason", default="", help="for automated creators: add a ticket whose --desc has no acceptance criteria, saying why. Logged on the ticket.")
 @click.option("--created-at", default=None, help="backdate the ticket's created/updated time (ISO date or datetime, e.g. 2026-08-15) — for importing history, not normal use")
 @click.option("--by", default=None, help="who's creating this — defaults to $TIX_AGENT if set. Used to skip your own entries in your inbox, nothing else.")
-def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, project, team, assignee, model, tags, no_note_reason, created_at, by):
-    """Add a new ticket."""
+def add(title, type_, desc, status, priority, parent, blocked_by, blocked_on, project, team, assignee, model, tags, no_note_reason, no_criteria_reason, created_at, by):
+    """Add a new ticket.
+
+    \b
+    --desc must say how someone can check the work is done, or nothing is created:
+      ## Acceptance Criteria
+      - <what someone can check>
+    (a line starting "Done when: ..." also counts)
+    """
     desc = _dash_is_stdin(desc, "--desc")
     parent_id = resolve_tid(parent) if parent else None
     blocked_by_id = resolve_tid(blocked_by) if blocked_by else None
     created_at = parse_created_at(created_at)
     by = resolve_by(by)
-    if type_ in AC_CHECKED_TYPES and not _has_acceptance(desc):
-        msg = (f"{type_} has no '## Acceptance Criteria' section (or 'done-when' line) in --desc: "
-               "say how someone can check it is done")
-        if AC_MISSING_IS_ERROR:
-            click.echo("error: " + msg, err=True)
-            raise SystemExit(1)
-        click.echo("warning: " + msg, err=True)
     _warn_opus_short(model, desc)
-    tid = die_on_tix_error(tixdb.add_ticket, type_, title, desc, status, priority, parent_id, project, team, assignee, model, tags, blocked_by_id, created_at, by, blocked_on, no_note_reason)
+    tid = die_on_tix_error(tixdb.add_ticket, type_, title, desc, status, priority, parent_id, project, team, assignee, model, tags, blocked_by_id, created_at, by, blocked_on, no_note_reason, no_criteria_reason)
     t = tixdb.get_ticket(tid)
     click.echo(f"created {t['ticket_key'] or ('#' + str(tid))}")
 

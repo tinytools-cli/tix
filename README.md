@@ -49,10 +49,12 @@ Say who you are (notes need an author), then register a project and a ticket:
 ```
 export TIX_AGENT=alice
 tix project add "My Project" --folder ~/projects/my-project
-tix add "Fix the login bug" --project "My Project" --model sonnet
+tix add "Fix the login bug" --project "My Project" --model sonnet \
+  --desc $'Users are logged out on refresh.\n\n## Acceptance Criteria\n- reloading keeps you signed in'
 ```
 
-`--model` is required on every ticket — see "Why `--model` is required" below.
+Every new ticket needs acceptance criteria in its description (an `## Acceptance Criteria` section or a
+`Done when: ...` line). `--model` is required on every ticket — see "Why `--model` is required" below.
 
 List, inspect, update:
 

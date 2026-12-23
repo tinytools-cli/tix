@@ -1,10 +1,10 @@
 """TI-131: deleting a ticket keeps who, when and everything on it; needs a name; keys are not reused."""
 import sqlite3
-from helpers import Server, add, make_sandbox, ok, run, seed
+from helpers import CRITERIA, Server, add, make_sandbox, ok, run, seed
 
 sb = make_sandbox()
 epic = seed(sb)
-key = add(sb, "doomed", "--parent", epic, "--desc", "why it existed", "--assignee", "bob")
+key = add(sb, "doomed", "--parent", epic, "--desc", "why it existed\n\n" + CRITERIA, "--assignee", "bob")
 ok(sb, "note", "add", key, "found the cause")
 ok(sb, "update", key, "--status", "in_progress")
 ok(sb, "watch", "--parent", key, "--as", "carol")

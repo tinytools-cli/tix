@@ -41,11 +41,28 @@ Add a new ticket.
 | `--model TEXT` | **required** — haiku (triage/extraction) / sonnet (implementation) / opus (design/hard debugging), or a full model id. Decide before starting, use it for the task. |
 | `--tags TEXT` | |
 | `--no-note-reason TEXT` | needed to add a ticket that is already `done` / `in_prod`: why. Logged as a note. |
+| `--no-criteria-reason TEXT` | for automated creators: create the ticket without acceptance criteria, saying why. Logged on the ticket. |
 | `--created-at TEXT` | backdate the ticket's created/updated time (ISO date or datetime, e.g. `2026-08-15`) — for importing history, not normal use |
 | `--by TEXT` | who's creating this — defaults to `$TIX_AGENT` if set. Used to skip your own entries in your inbox, nothing else. |
 
-`--status blocked` requires `--blocked-on`. `add` warns (never blocks) if a story, task or bug has no
-`## Acceptance Criteria` section or `done-when` line in `--desc`, or if `opus` is declared on a
+`add` refuses a ticket of any type whose description has no acceptance criteria: it exits non-zero and
+creates nothing. Write them on their own lines (real line breaks):
+
+```
+tix add "Fix login" --project WEB --model sonnet --desc - <<'END'
+Users are logged out on refresh.
+
+## Acceptance Criteria
+- reloading the page keeps you signed in
+END
+```
+
+A line starting `Done when: ...` also counts. An empty section or the unfilled template
+(`[context]`, `[action]`, `[outcome]`) does not. `--no-criteria-reason "why"` creates the ticket anyway and
+logs the reason on it; that entry does not count as the note needed to close it. The web page and API follow
+the same rule (API field `no_criteria_reason`). Editing existing tickets never asks for criteria.
+
+`--status blocked` requires `--blocked-on`. `add` warns (never blocks) if `opus` is declared on a
 description shorter than 200 characters.
 
 ## `tix list`

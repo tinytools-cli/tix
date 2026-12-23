@@ -26,6 +26,12 @@ anything outward-facing), pay for the better model.
 Then use that model for the work. tix records the choice and can't check it. If parts of the work need
 different models, file separate tickets.
 
+## Say how it will be checked, before starting
+
+A ticket needs acceptance criteria: an `## Acceptance Criteria` section, or a `Done when: ...` line, saying
+what someone else can check without asking what "done" means. `tix add` refuses a ticket without them
+(`--no-criteria-reason` is the way out for automated creators, and is logged).
+
 ## Finishing means a note, not a status
 
 Write the note for someone with none of your context, which includes you next week:

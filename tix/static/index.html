@@ -203,7 +203,7 @@
     </div>
     <div class="field"><label>tags</label><input id="m-tags" placeholder="comma,separated" /></div>
     <div class="field" style="position:relative;">
-      <label>description <span class="tag">(type / for a template)</span></label>
+      <label>description <span class="tag">(new tickets need a "## Acceptance Criteria" section; type / for a template)</span></label>
       <textarea id="m-desc" rows="4"></textarea>
       <div id="desc-template-menu" class="template-menu" style="display:none;"></div>
     </div>
@@ -551,11 +551,11 @@ function toggleNewModel() {
 
 const DESC_TEMPLATES = {
   bug: {
-    placeholder: 'Steps to reproduce, expected vs actual...',
-    snippet: 'Steps to reproduce:\n1. \n2. \n\nExpected: \nActual: ',
+    placeholder: 'Steps to reproduce, expected vs actual... then ## Acceptance Criteria',
+    snippet: 'Steps to reproduce:\n1. \n2. \n\nExpected: \nActual: \n\n## Acceptance Criteria\n- Given [context], when [action], then [outcome]\n',
   },
   story: {
-    placeholder: 'As a [role], I want [goal], so that [benefit]. Then Acceptance Criteria below...',
+    placeholder: 'As a [role], I want [goal], so that [benefit]. Then ## Acceptance Criteria below...',
     snippet: 'As a [role], I want [goal], so that [benefit].\n' +
              '(One sentence. If you can\'t state the benefit, it\'s probably a task wearing a story\'s clothes.)\n\n' +
              '## Acceptance Criteria\n' +
@@ -564,16 +564,16 @@ const DESC_TEMPLATES = {
              '- Given [context], when [action], then [outcome]\n',
   },
   task: {
-    placeholder: 'What needs to happen, and why...',
-    snippet: 'What needs to happen:\n\nWhy:\n',
+    placeholder: 'What needs to happen, and why... then ## Acceptance Criteria',
+    snippet: 'What needs to happen:\n\nWhy:\n\n## Acceptance Criteria\n- Given [context], when [action], then [outcome]\n',
   },
   epic: {
-    placeholder: 'Outcome and scope for the tasks under this...',
-    snippet: 'Outcome: \n\nScope:\n- In: \n- Out: ',
+    placeholder: 'Outcome and scope for the tasks under this... then ## Acceptance Criteria',
+    snippet: 'Outcome: \n\nScope:\n- In: \n- Out: \n\n## Acceptance Criteria\n- Given [context], when [action], then [outcome]\n',
   },
   support: {
-    placeholder: 'Who reported it, impact, workaround...',
-    snippet: 'Reported by: \nImpact: \nWorkaround (if any): ',
+    placeholder: 'Who reported it, impact, workaround... then ## Acceptance Criteria',
+    snippet: 'Reported by: \nImpact: \nWorkaround (if any): \n\n## Acceptance Criteria\n- Given [context], when [action], then [outcome]\n',
   },
 };
 
@@ -783,7 +783,7 @@ async function save() {
                   'Cancel: keep this dialog open, to copy your text first.')) openTicket(editingId);
       return;
     }
-    alert('Error: ' + (err.message || err));
+    alert((err.code === 'needs_criteria' ? '' : 'Error: ') + (err.message || err));
     return;
   }
   closeModal();

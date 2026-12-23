@@ -134,6 +134,10 @@ class NeedsBlockedOn(TixError):
     """Refused: this would leave a ticket blocked without saying on whom or what."""
 
 
+class NeedsCriteria(TixError):
+    """Refused: a new ticket does not say how someone can check it is done."""
+
+
 class Conflict(TixError):
     """Refused: the ticket changed since the caller read it."""
 
@@ -570,6 +574,30 @@ NEEDS_NOTE = ("this ticket has no notes: add one saying what was done before clo
               "or give a reason for closing it without one")
 
 
+NEEDS_CRITERIA = """this ticket has no acceptance criteria, so it was not created. Add a section to the description saying
+how someone can check it is done (on its own lines, with real line breaks):
+
+## Acceptance Criteria
+- <what someone can check>
+
+A line starting "Done when: ..." also counts. An empty section or the unfilled template does not."""
+
+
+def has_acceptance(desc):
+    """True if desc has an '## Acceptance Criteria' section or a 'done when' / 'done-when' line with
+    something written in it: unfilled template lines and empty bullets don't count."""
+    desc = desc or ""
+    for m in re.finditer(r"^\s*##\s+Acceptance Criteria\b|^[\s>*_-]*done[- ]when\b", desc,
+                         re.IGNORECASE | re.MULTILINE):
+        body = re.split(r"^[ \t]*#{1,2}[ \t]", desc[m.end():], maxsplit=1, flags=re.MULTILINE)[0]
+        for line in body.splitlines():
+            if any(p in line for p in ("[context]", "[action]", "[outcome]", "(Concrete and testable")):
+                continue
+            if re.search(r"[^\W\d_]", re.sub(r"\[[ xX]?\]", "", line)):
+                return True
+    return False
+
+
 def _log_no_note_reason(conn, tid, reason, by, ts):
     conn.execute("INSERT INTO notes (ticket_id, author, text, created_at) VALUES (?, ?, ?, ?)",
                  (tid, by, f"closed without note: {reason.strip()}", ts))
@@ -590,8 +618,10 @@ def _check_parent(conn, tid, parent_id):
 
 def add_ticket(type_, title, description="", status="todo", priority="med", parent_id=None,
                project="", team="", assignee="", model="", tags="", blocked_by=None, created_at=None, by="", blocked_on="",
-               no_note_reason=""):
-    """A new ticket has no notes, so adding one already closed needs no_note_reason."""
+               no_note_reason="", no_criteria_reason=""):
+    """A new ticket needs acceptance criteria in its description (see has_acceptance), or
+    no_criteria_reason, which is logged on it. It has no notes, so adding one already closed needs
+    no_note_reason. Editing a ticket never asks for criteria."""
     if not project:
         raise TixError(
             "project is required. Pick an existing one (tix project list) or register a "
@@ -606,6 +636,9 @@ def add_ticket(type_, title, description="", status="todo", priority="med", pare
     assignee = norm_assignee(assignee)
     blocked_on = norm_blocked_on(blocked_on)
     _check_blocked(status, blocked_on)
+    missing_criteria = not has_acceptance(description)
+    if missing_criteria and not (no_criteria_reason or "").strip():
+        raise NeedsCriteria(NEEDS_CRITERIA)
     closing = status in CLOSED_STATUSES
     if closing and not (no_note_reason or "").strip():
         raise NeedsNote(NEEDS_NOTE)
@@ -636,6 +669,10 @@ def add_ticket(type_, title, description="", status="todo", priority="med", pare
                 "VALUES (?, 'created', NULL, ?, ?, ?)",
                 (tid, title, by, ts),
             )
+        if missing_criteria:
+            # its own kind, so it doesn't count as the note a ticket needs before it can be closed
+            conn.execute("INSERT INTO notes (ticket_id, author, text, created_at, kind) VALUES (?, ?, ?, ?, 'no_criteria')",
+                         (tid, by, f"created without acceptance criteria: {no_criteria_reason.strip()}", ts))
         if closing:
             _log_no_note_reason(conn, tid, no_note_reason, by, ts)
     return tid
@@ -745,7 +782,7 @@ def update_ticket(tid, by="", append_desc=None, no_note_reason="", expected_upda
         if not _missing_blocked_on(before["status"], before["blocked_on"]):
             _check_blocked(after["status"], after["blocked_on"])
         closing_unnoted = (after["status"] in CLOSED_STATUSES and before["status"] not in CLOSED_STATUSES
-                           and not conn.execute("SELECT 1 FROM notes WHERE ticket_id = ? LIMIT 1", (tid,)).fetchone())
+                           and not conn.execute("SELECT 1 FROM notes WHERE ticket_id = ? AND kind != 'no_criteria' LIMIT 1", (tid,)).fetchone())
         if closing_unnoted and not (no_note_reason or "").strip():
             raise NeedsNote(NEEDS_NOTE)
         for sha_field in ("staging_sha", "prod_sha"):

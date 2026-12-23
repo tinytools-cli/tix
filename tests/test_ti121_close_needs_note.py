@@ -1,5 +1,5 @@
 """TI-121: done/in_prod with zero notes fails with the five-point template; --no-note-reason is logged."""
-from helpers import make_sandbox, run, seed
+from helpers import CRITERIA, make_sandbox, run, seed
 
 sb = make_sandbox()
 k = seed(sb)
@@ -17,11 +17,11 @@ shown = run(sb, "show", k)[1]
 assert "status: done" in shown and "closed without note: trivial dup" in shown, shown
 
 # with a note: closes as before, no flag needed
-k2 = run(sb, "add", "second", "--project", "TT", "--model", "haiku")[1].split()[1]
+k2 = run(sb, "add", "second", "--project", "TT", "--model", "haiku", "--desc", CRITERIA)[1].split()[1]
 assert run(sb, "note", "add", k2, "did the thing")[0] == 0
 rc, out, err = run(sb, "update", k2, "--status", "in_prod")
 assert rc == 0, err
 # non-closing updates unaffected
-k3 = run(sb, "add", "third", "--project", "TT", "--model", "haiku")[1].split()[1]
+k3 = run(sb, "add", "third", "--project", "TT", "--model", "haiku", "--desc", CRITERIA)[1].split()[1]
 assert run(sb, "update", k3, "--status", "in_progress")[0] == 0
 print("ok")

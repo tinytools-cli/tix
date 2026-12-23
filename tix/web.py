@@ -55,10 +55,12 @@ async def refuse_foreign_requests(request, call_next):
 @app.exception_handler(tixdb.TixError)
 def tix_error(request, exc):
     """Any refused change is the caller's to fix: a 4xx with the reason, never a bare 500. The web
-    page looks at `code` for the two cases it can offer a way out of."""
+    page looks at `code` for the cases it can offer a way out of."""
     body = {"detail": str(exc)}
     if isinstance(exc, tixdb.NeedsNote):
         body["code"] = "needs_note"
+    if isinstance(exc, tixdb.NeedsCriteria):
+        body["code"] = "needs_criteria"
     if isinstance(exc, tixdb.Conflict):
         return JSONResponse({**body, "code": "conflict"}, status_code=409)
     return JSONResponse(body, status_code=400)
@@ -79,6 +81,7 @@ class TicketIn(BaseModel):
     model: str  # required — which model is doing the work, see db.add_ticket
     tags: str = ""
     no_note_reason: str = ""  # needed to add a ticket that is already closed
+    no_criteria_reason: str = ""  # for automated creators whose description has no acceptance criteria
 
 
 class TicketPatch(BaseModel):
@@ -141,7 +144,8 @@ def api_add(t: TicketIn):
     bid = _resolve_or_404(t.blocked_by) if t.blocked_by else None
     tid = tixdb.add_ticket(t.type, t.title, t.description, t.status, t.priority, pid,
                            t.project, t.team, t.assignee, t.model, t.tags, bid,
-                           blocked_on=t.blocked_on, no_note_reason=t.no_note_reason)
+                           blocked_on=t.blocked_on, no_note_reason=t.no_note_reason,
+                           no_criteria_reason=t.no_criteria_reason)
     return tixdb.get_ticket(tid)
 
 

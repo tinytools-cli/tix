@@ -1,7 +1,7 @@
 """TI-127: simultaneous `tix add` to one project must all succeed with distinct, gapless keys."""
 import sys
 from concurrent.futures import ThreadPoolExecutor
-from helpers import make_sandbox, run, seed
+from helpers import CRITERIA, make_sandbox, run, seed
 
 N = 30
 sb = make_sandbox()
@@ -9,7 +9,7 @@ seed(sb)  # TT-1
 
 
 def add(i):
-    return run(sb, "add", f"parallel {i}", "--project", "TT", "--model", "haiku", "--type", "support")
+    return run(sb, "add", f"parallel {i}", "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--type", "support")
 
 
 def race(fn, what):

@@ -1,9 +1,9 @@
 """TI-127: the CLI prints one clean line, not a traceback, when the database refuses a change."""
-from helpers import make_sandbox, run, seed
+from helpers import CRITERIA, make_sandbox, run, seed
 
 sb = make_sandbox()
 epic = seed(sb)
-base = ("--project", "TT", "--model", "haiku", "--type", "support")
+base = ("--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--type", "support")
 rc, out, err = run(sb, "add", "child", "--parent", epic, *base)
 child = out.split()[1]
 

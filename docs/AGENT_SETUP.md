@@ -19,7 +19,9 @@ reference). Follow this, don't just know it exists:
 
 - **File a ticket before starting any real unit of work** — not every command, not reads or
   quick lookups, but anything with a start and a finish someone might reasonably ask about
-  later: `tix add "<what you're doing>" --project <name> --model <tier> --status in_progress`.
+  later: `tix add "<what you're doing>" --project <name> --model <tier> --status in_progress --desc "..."`.
+  The description must include an `## Acceptance Criteria` section (on its own lines) saying how someone
+  can check it is done, or a `Done when: ...` line, otherwise nothing is created.
   **Lead the description with the one-line purpose**, like a commit message subject —
   `tix search` shows a preview of the description under each match, so a vague opener means
   the next agent can't tell if a result is relevant without opening it.

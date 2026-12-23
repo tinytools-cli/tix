@@ -1,11 +1,11 @@
 import sqlite3
-from helpers import make_sandbox, run, seed
+from helpers import CRITERIA, make_sandbox, run, seed
 
 sb = make_sandbox()
 k = seed(sb)  # assigned to Alice
 E = {"TIX_AGENT": "alice"}
 def add(title, *extra, by="tester"):
-    rc, out, err = run(sb, "add", title, "--project", "TT", "--model", "haiku", "--by", by, *extra)
+    rc, out, err = run(sb, "add", title, "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--by", by, *extra)
     assert rc == 0, err
     return out.split()[1]
 

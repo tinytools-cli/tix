@@ -1,5 +1,5 @@
 import sqlite3
-from helpers import make_sandbox, run, seed
+from helpers import CRITERIA, make_sandbox, run, seed
 
 # --- migration: build a DB with the OLD status CHECK and no sha columns, then open it ---
 sb = make_sandbox()
@@ -68,6 +68,6 @@ assert "staging_sha: \n" in run(sb, "show", k)[1]
 db = sqlite3.connect(sb / "tix.db")
 fields = {r[0] for r in db.execute("select field from ticket_events")}
 assert {"status", "prod_sha"} <= fields, fields
-rc, out, err = run(sb, "add", "direct", "--project", "TT", "--model", "haiku", "--status", "on_staging")
+rc, out, err = run(sb, "add", "direct", "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--status", "on_staging")
 assert rc == 0, err
 print("ti98 ok")

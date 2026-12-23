@@ -4,7 +4,7 @@ import os
 import sqlite3
 import stat
 import subprocess
-from helpers import PACKAGE, PY, environ, make_sandbox, ok, run, seed
+from helpers import CRITERIA, PACKAGE, PY, environ, make_sandbox, ok, run, seed
 
 OLDEST = """
 CREATE TABLE tickets (id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -54,7 +54,7 @@ assert "ancient one" in out and "└─" in out and "ancient two" in out, out
 assert len(copies(sb)) == 1
 ok(sb, "update", "2", "--type", "support", "--status", "on_staging")
 assert run(sb, "project", "add", "P", "--folder", str(sb / "p"))[0] == 0
-ok(sb, "add", "new", "--project", "P", "--model", "haiku")
+ok(sb, "add", "new", "--project", "P", "--model", "haiku", "--desc", CRITERIA)
 
 # an upgrade that fails every time: old data untouched, still one copy
 sb = make_sandbox()

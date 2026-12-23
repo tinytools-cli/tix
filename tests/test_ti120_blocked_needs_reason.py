@@ -1,5 +1,5 @@
 """TI-120: status blocked needs --blocked-on (add and update); `list --blocked-on ''` lists blocked tickets missing one."""
-from helpers import make_sandbox, run, seed
+from helpers import CRITERIA, make_sandbox, run, seed
 
 sb = make_sandbox()
 k = seed(sb)
@@ -17,9 +17,9 @@ rc, out, err = run(sb, "update", k, "--status", "blocked")
 assert rc == 0, err
 
 # add
-rc, out, err = run(sb, "add", "b1", "--project", "TT", "--model", "haiku", "--status", "blocked")
+rc, out, err = run(sb, "add", "b1", "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--status", "blocked")
 assert rc != 0 and "--blocked-on" in err, (out, err)
-rc, out, err = run(sb, "add", "b2", "--project", "TT", "--model", "haiku", "--status", "blocked", "--blocked-on", "NS-3")
+rc, out, err = run(sb, "add", "b2", "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--status", "blocked", "--blocked-on", "NS-3")
 assert rc == 0, err
 
 # legacy blocked ticket (no reason) is untouched and listed by --blocked-on ''

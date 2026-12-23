@@ -3,7 +3,7 @@
 Requires Python 3.10+ and [pipx](https://pipx.pypa.io/). Pin a release tag so installs are repeatable:
 
 ```
-pipx install git+https://github.com/tinytools-cli/tix@v0.9.0
+pipx install git+https://github.com/tinytools-cli/tix@v0.10.0
 tix init
 tix doctor
 ```

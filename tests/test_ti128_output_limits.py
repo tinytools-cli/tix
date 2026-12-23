@@ -3,13 +3,13 @@ no model nudge; short --help."""
 import os
 import pty
 import subprocess
-from helpers import CLI, environ, load, make_sandbox, ok, run, seed
+from helpers import CRITERIA, CLI, environ, load, make_sandbox, ok, run, seed
 
 sb = make_sandbox()
 k = seed(sb)
 db = load(sb, "db")
 for i in range(69):
-    db.add_ticket("support", f"bulk {i}", project="TT", model="haiku")
+    db.add_ticket("support", f"bulk {i}", project="TT", model="haiku", description=CRITERIA)
 
 
 def rows(text):
@@ -55,8 +55,8 @@ assert run(sb, "search", "bulk 68")[2] == ""
 
 # the limit never drops open work in favour of closed tickets
 for i in range(60):
-    db.add_ticket("support", f"crowd old {i}", project="TT", model="haiku", priority="urgent", status="done", no_note_reason="seed")
-db.add_ticket("support", "crowd still open", project="TT", model="haiku", priority="urgent")
+    db.add_ticket("support", f"crowd old {i}", project="TT", model="haiku", description=CRITERIA, priority="urgent", status="done", no_note_reason="seed")
+db.add_ticket("support", "crowd still open", project="TT", model="haiku", description=CRITERIA, priority="urgent")
 for got, _ in (shell("list", CLAUDECODE="1"), shell("list", "--tree", CLAUDECODE="1")):
     assert len(got) == 50 and any("crowd still open" in r for r in got), got[-3:]
 got = rows(ok(sb, "search", "crowd"))
@@ -84,13 +84,13 @@ ok(sb, "update", k, "--desc", "x" * 40000, "--by", "bob")
 ok(sb, "update", k, "--append-desc", "y" * 118, "--by", "bob")
 ok(sb, "note", "add", k, "w" * 3000, "--author", "bob")
 out = ok(sb, "inbox", "alice")
-assert "description changed (bob) (+40000 chars)" in out and "(+120 chars)" in out, out[:300]
+assert f"description changed (bob) (+{40000 - len(CRITERIA)} chars)" in out and "(+120 chars)" in out, out[:300]
 assert "(+2500 chars)" in out and len(out) < 1500, len(out)
 ok(sb, "note", "add", k, "w" * 3000, "--author", "bob")
 assert "w" * 3000 in ok(sb, "inbox", "alice", "--all")
 
 # 5.5 no model nudge, anywhere
-for args in (("show", k), ("update", k, "--status", "in_progress"), ("add", "n", "--project", "TT", "--model", "opus", "--type", "support", "--desc", "z" * 250)):
+for args in (("show", k), ("update", k, "--status", "in_progress"), ("add", "n", "--project", "TT", "--model", "opus", "--type", "support", "--desc", "z" * 250 + "\n\n" + CRITERIA)):
     rc, out, err = run(sb, *args)
     assert rc == 0 and err == "", err
 # 5.6 help stays short but says what an agent needs

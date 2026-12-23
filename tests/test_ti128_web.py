@@ -1,12 +1,12 @@
 """TI-128: the web API follows the same rules as the CLI, clears links, refuses stale saves, and
 combines search with the other filters. Plus checks on the page itself that need no browser."""
 import re
-from helpers import CODE, Server, add, field, make_sandbox, ok, seed
+from helpers import CRITERIA, CODE, Server, add, field, make_sandbox, ok, seed
 
 sb = make_sandbox()
 epic = seed(sb)
 child = add(sb, "child apple", "--parent", epic, "--assignee", "bob")
-other = add(sb, "other apple", "--assignee", "carol", "--desc", "long text")
+other = add(sb, "other apple", "--assignee", "carol", "--desc", "long text\n\n" + CRITERIA)
 ok(sb, "team", "add", "Red")
 
 with Server(sb) as web:
@@ -27,7 +27,7 @@ with Server(sb) as web:
         assert web.request(method, "/api/tickets/99999", {"title": "x"} if method == "PATCH" else None)[0] == 404, method
 
     # 2.6
-    new = {"title": "x", "project": "TT", "model": "haiku"}
+    new = {"title": "x", "project": "TT", "model": "haiku", "description": CRITERIA}
     assert web.request("POST", "/api/tickets", {**new, "status": "blocked"})[0] == 400
     code, answer = web.request("POST", "/api/tickets", {**new, "status": "done"})
     assert code == 400 and answer["code"] == "needs_note", answer

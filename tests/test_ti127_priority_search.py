@@ -1,12 +1,12 @@
 """TI-127: priority order is urgent, high, med, low; search ANDs its words, literally."""
-from helpers import make_sandbox, run, seed
+from helpers import CRITERIA, make_sandbox, run, seed
 
 sb = make_sandbox()
 seed(sb)
 
 
 def add(title, *extra):
-    rc, out, err = run(sb, "add", title, "--project", "TT", "--model", "haiku", "--type", "support", *extra)
+    rc, out, err = run(sb, "add", title, "--project", "TT", "--model", "haiku", "--desc", CRITERIA, "--type", "support", *extra)
     assert rc == 0, err
     return out.split()[1]
 
@@ -31,7 +31,7 @@ check("list order", keys("list", "--assignee", "sorter"), want)
 check("list --tree order", keys("list", "--tree", "--assignee", "sorter"), want)
 check("search order", keys("search", "sorting"), want)
 
-a = add("Refund from the vendor for hosting", "--desc", "invoice Ñandú")
+a = add("Refund from the vendor for hosting", "--desc", "invoice Ñandú\n\n" + CRITERIA)
 b = add("vendor refund: exact phrase")
 c = add("100% done with snake_case")
 d = add("100 done with snakeXcase")

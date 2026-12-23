@@ -21,6 +21,7 @@ PY = sys.executable
 PACKAGE = (ROOT / "tix" / "cli.py").exists()
 CODE = ROOT / "tix" if PACKAGE else ROOT
 CLI = [PY, "-m", "tix.cli" if PACKAGE else "cli"]
+CRITERIA = "## Acceptance Criteria\n- it works"  # a new ticket is refused without it
 
 
 def make_sandbox():
@@ -64,12 +65,13 @@ def ok(sandbox, *args, **kw):
 def seed(sandbox):
     """Register project 'TT' and add one ticket, assigned to Alice; returns the ticket key."""
     ok(sandbox, "project", "add", "Test Proj", "--key", "TT", "--folder", str(sandbox / "proj"))
-    return ok(sandbox, "add", "seed ticket", "--project", "TT", "--model", "haiku", "--assignee", "Alice").split()[1]
+    return ok(sandbox, "add", "seed ticket", "--project", "TT", "--model", "haiku", "--assignee", "Alice",
+              "--desc", CRITERIA).split()[1]
 
 
 def add(sandbox, title, *extra):
     """Add a ticket to TT; returns its key."""
-    return ok(sandbox, "add", title, "--project", "TT", "--model", "haiku", "--type", "support", *extra).split()[1]
+    return ok(sandbox, "add", title, "--project", "TT", "--model", "haiku", "--type", "support", "--desc", CRITERIA, *extra).split()[1]
 
 
 def field(sandbox, key, name):

@@ -4,6 +4,7 @@ The temp dirs are deleted when the test process ends, pass or fail.
 
 Works for both layouts: cli.py/db.py/web.py side by side, or a `tix/` package."""
 import atexit
+import http.client
 import importlib
 import json
 import os
@@ -13,8 +14,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,8 +92,8 @@ def load(sandbox, module):
 class Server:
     """The real web app on a spare port: `with Server(sandbox) as web: web.request("GET", "/api/meta")`."""
 
-    def __init__(self, sandbox):
-        self.sandbox = sandbox
+    def __init__(self, sandbox, env=None):
+        self.sandbox, self.env = sandbox, env
 
     def __enter__(self):
         with socket.socket() as s:
@@ -103,7 +102,7 @@ class Server:
         app = "tix.web:app" if PACKAGE else "web:app"
         self.proc = subprocess.Popen(
             [PY, "-m", "uvicorn", app, "--host", "127.0.0.1", "--port", str(self.port), "--log-level", "critical"],
-            cwd=self.sandbox, env=environ(self.sandbox), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cwd=self.sandbox, env=environ(self.sandbox, self.env), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(100):
             try:
                 self.request("GET", "/api/meta")
@@ -117,13 +116,14 @@ class Server:
         self.proc.kill()
         self.proc.wait()
 
-    def request(self, method, path, body=None):
-        """(status code, parsed JSON)"""
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", method=method,
-                                     data=json.dumps(body).encode() if body is not None else None,
-                                     headers={"Content-Type": "application/json"})
+    def request(self, method, path, body=None, headers=None):
+        """(status code, parsed JSON). headers replace the usual ones; a None value leaves that one out."""
+        headers = {"Content-Type": "application/json", **(headers or {})}
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
         try:
-            with urllib.request.urlopen(req, timeout=60) as r:
-                return r.status, json.loads(r.read())
-        except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
+            conn.request(method, path, body=json.dumps(body) if body is not None else None,
+                         headers={k: v for k, v in headers.items() if v is not None})
+            r = conn.getresponse()
+            return r.status, json.loads(r.read())
+        finally:
+            conn.close()

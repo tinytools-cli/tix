@@ -3,7 +3,7 @@
 Requires Python 3.10+ and [pipx](https://pipx.pypa.io/). Pin a release tag so installs are repeatable:
 
 ```
-pipx install git+https://github.com/tinytools-cli/tix@v0.8.0
+pipx install git+https://github.com/tinytools-cli/tix@v0.9.0
 tix init
 tix doctor
 ```
@@ -30,6 +30,21 @@ systemctl --user enable --now tix-web.service
 ```
 
 Run `loginctl enable-linger $USER` if it should keep running after you log out.
+
+### Opening it under another name
+
+The dashboard has no login, so it answers only to `localhost`, `127.0.0.1` and `[::1]`, and refuses changes
+sent by other sites' pages. An SSH tunnel to `localhost` works as it is. If you put it behind a reverse proxy,
+a VPN name or your own domain, list the names in `TIX_WEB_HOSTS` where the server starts, then restart it:
+
+```
+TIX_WEB_HOSTS=tix.example.com,box.example.net:8791 tix-web
+```
+
+Write the name as it stands in the browser's address bar, with the port if one shows there. For the systemd
+service, add a line `Environment=TIX_WEB_HOSTS=...`. A name that isn't listed gets a 403 that says so.
+Anyone who can reach that address can read and change every ticket: keep it on a private network, or put a
+login in front.
 
 ## Upgrading
 

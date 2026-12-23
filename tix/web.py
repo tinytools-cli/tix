@@ -1,5 +1,6 @@
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
@@ -11,6 +12,44 @@ from . import db as tixdb
 tixdb.init_db()
 
 app = FastAPI(title="tix")
+
+
+def _name_port(netloc):
+    """'Example.com:8791' -> ('example.com', 8791). No port, 80 and 443 are all None: a browser leaves the
+    default port out. (None, None) if it isn't a plain host."""
+    try:
+        parts = urlsplit(f"//{netloc}")
+        if not parts.hostname or parts.netloc != netloc or "@" in netloc:
+            return None, None
+        return parts.hostname.rstrip("."), None if parts.port in (80, 443) else parts.port
+    except ValueError:
+        return None, None
+
+
+ALLOWED_NAMES = {_name_port(h)[0] for h in tixdb.web_hosts()} - {None}
+# Not the loopback names: other local servers share those, and their pages are not tix.
+OWN_ADDRESSES = {_name_port(h) for h in tixdb.web_hosts() if h not in tixdb.LOOPBACK_HOSTS}
+
+
+@app.middleware("http")
+async def refuse_foreign_requests(request, call_next):
+    """There is no login, so the browser must not become a way in for other sites. A page on another site
+    can point its own name at this machine (then Host is a foreign name) or just send a write here (then
+    Origin is a foreign one). Programs other than browsers send no Origin and are unaffected."""
+    host = request.headers.get("host", "")
+    if _name_port(host)[0] not in ALLOWED_NAMES:
+        return JSONResponse({"detail": f"tix does not answer to the host name '{host}'. If this is your own address "
+                                       "for it, add the name to TIX_WEB_HOSTS where the web server starts, and "
+                                       "restart it."}, status_code=403)
+    origin = request.headers.get("origin")
+    if origin is not None and request.method not in ("GET", "HEAD", "OPTIONS"):
+        source = _name_port(origin.partition("://")[2])
+        # the second test is for a proxy that replaces Host with its own idea of the name
+        if source[0] is None or (source != _name_port(host) and source not in OWN_ADDRESSES):
+            return JSONResponse({"detail": f"refused: this change was sent by a page from '{origin}', not by tix. "
+                                           "If that is your own address for tix, add it to TIX_WEB_HOSTS (name:port) "
+                                           "where the web server starts, and restart it."}, status_code=403)
+    return await call_next(request)
 
 
 @app.exception_handler(tixdb.TixError)
@@ -65,7 +104,7 @@ class TicketPatch(BaseModel):
 
 class ProjectIn(BaseModel):
     name: str
-    folder: str  # required — where this project's context/files live, see db.add_project
+    folder: str  # required — where this project's context/files live. Recorded, never created from here
     key: Optional[str] = None
 
 
@@ -131,7 +170,7 @@ def api_patch(tid: str, patch: TicketPatch):
 def api_delete(tid: str):
     real_id = _resolve_or_404(tid)
     try:
-        tixdb.delete_ticket(real_id)
+        tixdb.delete_ticket(real_id, by="web")
     except tixdb.TixError as e:
         raise HTTPException(409, str(e))
     return {"ok": True}
@@ -172,7 +211,7 @@ def api_projects():
 @app.post("/api/projects")
 def api_project_add(p: ProjectIn):
     try:
-        return tixdb.add_project(p.name, p.folder, p.key)
+        return tixdb.add_project(p.name, p.folder, p.key, create=False)
     except tixdb.TixError as e:
         raise HTTPException(400, str(e))
 

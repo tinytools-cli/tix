@@ -1,5 +1,6 @@
 import hashlib
 import heapq
+import json
 import os
 import re
 import shutil
@@ -14,6 +15,20 @@ from pathlib import Path
 _default_dir = Path.home() / ".tix"
 _default_dir.mkdir(parents=True, exist_ok=True)
 DB_PATH = Path(os.environ.get("TIX_DB_PATH") or (_default_dir / "tix.db"))
+
+# Names the web page answers to. A request under any other name is refused, because that is how a
+# hostile web page reaches a server on this machine (DNS rebinding). $TIX_WEB_HOSTS adds more, comma or
+# space separated: name, or name:port when browsers see a port other than 80/443 at a proxy.
+LOOPBACK_HOSTS = ("localhost", "127.0.0.1", "[::1]")
+# This installation's own address(es), same format.
+EXTRA_HOSTS = ()
+
+
+def web_hosts():
+    """Every allowed name. A pasted address (https://name/) counts as the name in it."""
+    added = re.findall(r"[^,\s]+", os.environ.get("TIX_WEB_HOSTS", ""))
+    return [*LOOPBACK_HOSTS, *EXTRA_HOSTS, *(re.sub(r"^https?://|/+$", "", h) for h in added)]
+
 
 TYPES = ("epic", "story", "task", "bug", "support")
 # Release stages (TI-98): in_progress -> on_staging (built, live on staging) -> in_prod (live in
@@ -94,6 +109,15 @@ CREATE TABLE IF NOT EXISTS watches (
     watcher TEXT NOT NULL COLLATE NOCASE,
     ticket_id INTEGER NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
     PRIMARY KEY (watcher, ticket_id)
+);
+CREATE TABLE IF NOT EXISTS deleted_tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id INTEGER NOT NULL,
+    ticket_key TEXT,
+    title TEXT NOT NULL,
+    deleted_by TEXT NOT NULL,
+    deleted_at TEXT NOT NULL,
+    record TEXT NOT NULL
 );
 """
 
@@ -396,12 +420,20 @@ def resolve_project(conn, identifier):
     ).fetchone()
 
 
+def _make_folder(folder):
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError as e:
+        raise TixError(f"couldn't create folder '{folder}': {e}")
+
+
 def resolve_team(conn, identifier):
     return conn.execute("SELECT * FROM teams WHERE name = ? COLLATE NOCASE", (identifier,)).fetchone()
 
 
-def add_project(name, folder="", key=None):
-    """Register a project, or fix up an existing one's folder.
+def add_project(name, folder="", key=None, create=True):
+    """Register a project, or fix up an existing one's folder. create=False (the web API) only records
+    the path: a request must not be able to make directories on this machine.
 
     TI-88: re-running this on an existing name used to
     silently ignore a changed --folder and return the stale row -- CLI still
@@ -413,7 +445,7 @@ def add_project(name, folder="", key=None):
         raise TixError(
             "folder is required — where does this project's context/files/downloads live? "
             "An absolute path, e.g. /home/you/Projects/my-project. Doesn't need to be a codebase; "
-            "every project gets one. Created if it doesn't exist yet."
+            "every project gets one."
         )
     if not os.path.isabs(folder):
         raise TixError(f"folder must be an absolute path, got '{folder}'")
@@ -430,10 +462,8 @@ def add_project(name, folder="", key=None):
             if existing.get("folder") == folder:
                 existing["_state"] = "unchanged"
                 return existing
-            try:
-                os.makedirs(folder, exist_ok=True)
-            except OSError as e:
-                raise TixError(f"couldn't create folder '{folder}': {e}")
+            if create:
+                _make_folder(folder)
             conn.execute("UPDATE projects SET folder = ? WHERE key = ?", (folder, existing["key"]))
             existing["folder"] = folder
             existing["_state"] = "updated"
@@ -445,10 +475,8 @@ def add_project(name, folder="", key=None):
                 raise TixError(f"key '{key}' is already used by another project")
         else:
             key = _derive_key(name, taken)
-        try:
-            os.makedirs(folder, exist_ok=True)
-        except OSError as e:
-            raise TixError(f"couldn't create folder '{folder}': {e}")
+        if create:
+            _make_folder(folder)
         conn.execute("INSERT INTO projects (key, name, next_seq, folder, created_at) VALUES (?, ?, 1, ?, ?)",
                      (key, name, folder, now()))
     return {"key": key, "name": name, "next_seq": 1, "folder": folder, "_state": "created"}
@@ -483,10 +511,7 @@ def set_project_folder(identifier, folder, create=True):
         if not proj:
             raise TixError(f"no such project '{identifier}'")
         if create:
-            try:
-                os.makedirs(folder, exist_ok=True)
-            except OSError as e:
-                raise TixError(f"couldn't create folder '{folder}': {e}")
+            _make_folder(folder)
         conn.execute("UPDATE projects SET folder = ? WHERE key = ?", (folder, proj["key"]))
     return {"key": proj["key"], "name": proj["name"], "old_folder": proj["folder"], "folder": folder}
 
@@ -665,15 +690,19 @@ def list_tickets(status=None, type_=None, priority=None, parent_id=None, project
     return [dict(r) for r in rows]
 
 
+def _read_ticket(conn, tid):
+    row = conn.execute(
+        "SELECT t.*, p.ticket_key AS parent_key, b.ticket_key AS blocked_by_key FROM tickets t "
+        "LEFT JOIN tickets p ON p.id = t.parent_id "
+        "LEFT JOIN tickets b ON b.id = t.blocked_by WHERE t.id = ?",
+        (tid,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def get_ticket(tid):
     with session() as conn:
-        row = conn.execute(
-            "SELECT t.*, p.ticket_key AS parent_key, b.ticket_key AS blocked_by_key FROM tickets t "
-            "LEFT JOIN tickets p ON p.id = t.parent_id "
-            "LEFT JOIN tickets b ON b.id = t.blocked_by WHERE t.id = ?",
-            (tid,),
-        ).fetchone()
-    return dict(row) if row else None
+        return _read_ticket(conn, tid)
 
 
 def update_ticket(tid, by="", append_desc=None, no_note_reason="", expected_updated_at=None, **fields):
@@ -752,9 +781,15 @@ def update_ticket(tid, by="", append_desc=None, no_note_reason="", expected_upda
     return get_ticket(tid)
 
 
-def delete_ticket(tid):
-    """Refuses (TixError) while other tickets still point at this one; never cascades."""
+def delete_ticket(tid, by):
+    """Moves the ticket, with its notes, history and watchers, into deleted_tickets. Its key is never
+    given out again. Refuses (TixError) while other tickets still point at this one."""
+    if not (by or "").strip():
+        raise TixError("say who is deleting this ticket")
     with session(write=True) as conn:
+        ticket = _read_ticket(conn, tid)
+        if not ticket:
+            raise TixError(f"no such ticket 'id={tid}'")
         for column, problem, fix in (
             ("parent_id", "it still has child tickets", "Delete them or give them another parent first."),
             ("blocked_by", "other tickets are marked as blocked by it", "Clear their blocked-by first."),
@@ -765,7 +800,34 @@ def delete_ticket(tid):
             if keys:
                 shown = ", ".join(keys[:5]) + (f" and {len(keys) - 5} more" if len(keys) > 5 else "")
                 raise TixError(f"can't delete this ticket: {problem} ({shown}). {fix}")
+        record = {"ticket": ticket}
+        for name, sql in (("notes", "SELECT * FROM notes WHERE ticket_id = ? ORDER BY id"),
+                          ("events", "SELECT * FROM ticket_events WHERE ticket_id = ? ORDER BY id"),
+                          ("watches", "SELECT * FROM watches WHERE ticket_id = ?")):
+            record[name] = [dict(r) for r in conn.execute(sql, (tid,))]
+        conn.execute("INSERT INTO deleted_tickets (ticket_id, ticket_key, title, deleted_by, deleted_at, record) "
+                     "VALUES (?, ?, ?, ?, ?, ?)",
+                     (tid, ticket["ticket_key"], ticket["title"], by.strip(), now(), json.dumps(record, ensure_ascii=False)))
         conn.execute("DELETE FROM tickets WHERE id = ?", (tid,))
+
+
+def list_deleted():
+    """Who deleted what and when, newest first."""
+    with session() as conn:
+        rows = conn.execute("SELECT ticket_id, ticket_key, title, deleted_by, deleted_at FROM deleted_tickets "
+                            "ORDER BY id DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def get_deleted(identifier):
+    """The kept record of a deleted ticket, by key or old id: deleted_by, deleted_at, and `record` with the
+    full ticket, notes, events and watches. None if no such ticket was deleted."""
+    s = str(identifier)
+    column = "ticket_id" if re.fullmatch(r"[0-9]{1,18}", s) else "ticket_key"
+    with session() as conn:
+        row = conn.execute(f"SELECT * FROM deleted_tickets WHERE {column} = ? COLLATE NOCASE ORDER BY id DESC LIMIT 1",
+                           (int(s) if column == "ticket_id" else s,)).fetchone()
+    return {**dict(row), "record": json.loads(row["record"])} if row else None
 
 
 def _search_terms(text):

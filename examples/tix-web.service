@@ -6,6 +6,8 @@
 # TIX_WEB_COMMAND  full path to the tix-web executable, e.g. the output of `command -v tix-web`
 # TIX_DB_FILE      full path to the database, e.g. /home/USER/.tix/tix.db (the `tix init` default)
 # TIX_WEB_PORT     TCP port to listen on (default 8791; the dashboard binds 127.0.0.1 only)
+# To open it under a name other than localhost (a proxy, a VPN name), also uncomment TIX_WEB_HOSTS below;
+# see docs/INSTALL.md.
 
 [Unit]
 Description=tix web dashboard
@@ -15,6 +17,7 @@ After=network.target
 Type=simple
 Environment=TIX_DB_PATH=TIX_DB_FILE
 Environment=TIX_WEB_PORT=8791
+# Environment=TIX_WEB_HOSTS=tix.example.com,box.example.net:8791
 ExecStart=TIX_WEB_COMMAND
 Restart=on-failure
 RestartSec=3

@@ -48,14 +48,24 @@ it. Measure `len()` of the text exactly the way `guard check` does, not `os.path
 ## What counts as "real work"
 
 By default, a generic set of patterns: `git commit`/`push`, `systemctl`, `docker run`/`build`,
-`apt install`, `rm`/`mv`/`chmod`, plus (only for `--format claude-code`) Edit/Write tool calls.
+`apt install`, `rm`/`mv`/`chmod`, plus (only for `--format claude-code`) Edit, Write, MultiEdit and
+NotebookEdit tool calls.
+
+With `--format claude-code` only tool calls that ran count, for work and for tix alike. Chat text, files
+that were read, and quoted text such as `echo "git commit"` do not. A `tix add`, `update` or `note add`
+counts when it succeeded: tix's own confirmation is in the output, or the output was sent elsewhere and the
+call did not fail. If a line of the transcript can't be read, the turn is let through.
+
 That's a reasonable default for an agent that edits files and runs shell commands — and a
 **wrong** one for an agent whose real work is sending email or driving a browser, which is
 exactly the case [examples/role-confs/assistant.conf](../examples/role-confs/assistant.conf)
 exists for.
 
 Point `--conf` at your own file — one regex per line, `#` for comments — and it **extends** the
-defaults for that role: your patterns plus the generic set, including the Edit/Write signal.
+defaults for that role: your patterns plus the generic set, including the file-edit signal.
+Your patterns are searched in the full text of each shell command, quoted parts included. For other
+tools they see `{"name":"TOOL","input":{...}}`, where `input` is filled only for MCP tools (`mcp__...`)
+and leaves out values containing spaces, because those are prose.
 Write a conf as "the extra things my job does that the defaults miss," not as a full
 replacement — a role-conf that doesn't mention file edits at all still gets them covered by
 the defaults. Pass `--conf-only` if a role genuinely wants to declare its complete rule set

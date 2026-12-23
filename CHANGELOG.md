@@ -3,6 +3,38 @@
 All notable changes to tix are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.9.0] - 2026-12-22
+
+**Behaviour changes. Check your setup if any of these apply:**
+
+- **The web dashboard answers only to `localhost`, `127.0.0.1` and `[::1]`.** If you open it under any other
+  name or IP address (a reverse proxy, a VPN name, `--host 0.0.0.0`), it now returns 403 until you start it
+  with `TIX_WEB_HOSTS=name[:port][,more]`. See `docs/INSTALL.md`.
+- The web API refuses changes sent by a page from another site or another port (403). Scripts are unaffected.
+- The web API needs `Content-Type: application/json` on requests with a body, on every installation: the
+  minimum FastAPI version is now 0.132.0.
+- Registering a project through the web page or API no longer creates its folder. `tix project add` still does.
+- `tix rm` needs `--by NAME` or `TIX_AGENT`, and prints `deleted MY-1 (record kept: ...)` instead of
+  `deleted #1`.
+- `tix guard check` counts only tool calls that ran and, for tix, that succeeded. Turns that passed because
+  some text mentioned `tix add` are now blocked; turns blocked because some text mentioned `git commit` pass.
+  Role-conf patterns no longer see chat text or tool output.
+- `tix doctor` prints one more line, `web hosts`.
+
+### Added
+- Deleted tickets keep a record: `tix rm --list` shows what was deleted, when and by whom, and
+  `tix show --deleted KEY` prints the ticket with its notes and history. The record lives in a new table; the
+  existing tables are unchanged, so an older tix can still use the same database (its deletes leave no record).
+- `TIX_WEB_HOSTS`. `tix init` and `tix doctor` show the names in use.
+
+### Security
+- A hostile web page could read and change tickets by pointing its own host name at your machine (DNS
+  rebinding). With FastAPI older than 0.132.0, any page could also create tickets, teams and folders.
+- `tix guard check --session` could write its checkpoint file outside `~/.tix/guard-checkpoints`.
+
+### Fixed
+- `tix guard check` recognises MultiEdit, NotebookEdit and `git -C DIR commit`.
+
 ## [0.8.0] - 2026-12-21
 
 **Behaviour changes. Check your scripts if they do any of these:**

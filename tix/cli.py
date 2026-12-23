@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 import os
 import re
+import shlex
 import stat
 import sys
 import urllib.request
@@ -322,7 +324,10 @@ def _has_acceptance(desc):
 def resolve_tid(identifier):
     tid = tixdb.resolve_ticket_id(identifier)
     if tid is None:
-        click.echo(f"no such ticket '{identifier}'", err=True)
+        gone = tixdb.get_deleted(identifier)
+        hint = (f": deleted by {gone['deleted_by']} on {fmt_ts(gone['deleted_at'])}. "
+                f"`tix show --deleted {identifier}` prints it") if gone else ""
+        click.echo(f"no such ticket '{identifier}'{hint}", err=True)
         raise SystemExit(1)
     return tid
 
@@ -379,6 +384,7 @@ def cli(ctx):
     \b
     Environment: TIX_AGENT = your name (default author, whose inbox).
     TIX_LIMIT = rows shown by list/search/inbox (default 50, 0 = all).
+    TIX_WEB_HOSTS = more host names the web page may be opened under.
 
     \b
     Run `tix <command> --help` for every option. Why these conventions:
@@ -588,15 +594,37 @@ def teams():
 
 @cli.command()
 @click.argument("tid")
-def show(tid):
+@click.option("--deleted", is_flag=True, help="print the kept record of a deleted ticket: who deleted it and when, the ticket, its notes and its history")
+def show(tid, deleted):
     """Show full detail for one ticket (by ticket key or id), including its notes."""
+    if deleted:
+        _show_deleted(tid)
+        return
     real_id = resolve_tid(tid)
-    t = tixdb.get_ticket(real_id)
+    _echo_ticket(tixdb.get_ticket(real_id), tixdb.list_notes(real_id))
+
+
+def _show_deleted(tid):
+    gone = tixdb.get_deleted(tid)
+    if not gone:
+        click.echo(f"no deleted ticket '{tid}' (tix rm --list shows them all)", err=True)
+        raise SystemExit(1)
+    click.echo(f"DELETED by {gone['deleted_by']} on {fmt_ts(gone['deleted_at'])}\n")
+    record = gone["record"]
+    _echo_ticket(record["ticket"], record["notes"])
+    if record["events"]:
+        click.echo("\nhistory:")
+        for e in record["events"]:
+            who = f" ({e['author']})" if e["author"] else ""
+            what = "created" if e["field"] == "created" else f"{e['field']}: {e['old_value']} -> {e['new_value']}"
+            click.echo(f"  [{fmt_ts(e['created_at'])}]{who} {what}")
+
+
+def _echo_ticket(t, notes):
     for k, v in t.items():
         if k in ("created_at", "updated_at"):
             v = fmt_ts(v)
         click.echo(f"{k}: {v}")
-    notes = tixdb.list_notes(real_id)
     if notes:
         click.echo("\nnotes:")
         for n in notes:
@@ -795,13 +823,36 @@ def update(tid, title, desc, append_desc, status, priority, type_, parent, block
 
 
 @cli.command()
-@click.argument("tid")
-def rm(tid):
+@click.argument("tid", required=False)
+@click.option("--by", default=None, help="who is deleting it: required, defaults to $TIX_AGENT")
+@click.option("--list", "list_", is_flag=True, help="list deleted tickets instead: when, which, by whom")
+@click.option("--all", "show_all", is_flag=True, help="with --list: print every one, not just 50")
+def rm(tid, by, list_, show_all):
     """Delete a ticket (by ticket key or id). Refused while it still has child tickets, or
-    while other tickets are marked as blocked by it."""
+    while other tickets are marked as blocked by it.
+
+    A full record is kept: `tix rm --list` shows what was deleted, `tix show --deleted <KEY>` prints
+    one with its notes and history. The key is never used again."""
+    if list_ == bool(tid):
+        raise click.UsageError("give a ticket to delete, or --list")
+    if list_:
+        rows = tixdb.list_deleted()
+        limit = _row_limit(show_all)
+        for r in rows[:limit]:
+            click.echo(f"[{fmt_ts(r['deleted_at'])}] {r['ticket_key'] or '#' + str(r['ticket_id']):<8} "
+                       f"deleted by {r['deleted_by']}: {r['title']}")
+        if not rows:
+            click.echo("no deleted tickets")
+        _echo_more(len(rows), limit, "`tix rm --list --all`")
+        return
+    by = resolve_by(by).strip()
+    if not by:
+        click.echo("--by is required (or set $TIX_AGENT) -- the record must say who deleted it. Nothing deleted.", err=True)
+        raise SystemExit(1)
     real_id = resolve_tid(tid)
-    die_on_tix_error(tixdb.delete_ticket, real_id)
-    click.echo(f"deleted #{real_id}")
+    key = tixdb.get_ticket(real_id)["ticket_key"] or f"#{real_id}"
+    die_on_tix_error(tixdb.delete_ticket, real_id, by)
+    click.echo(f"deleted {key} (record kept: tix show --deleted {key.lstrip('#')})")
 
 
 @cli.command()
@@ -998,22 +1049,223 @@ def watch(parent, stop, who):
     click.echo(f"watching {parent} -- new children will appear in tix inbox")
 
 
-# Generic "did real work happen" heuristics, in case no role-conf is given or
-# readable. Shell-command oriented so they work against either transcript format.
+# Generic "did real work happen" heuristics, in case no role-conf is given or readable.
+# git's own options may sit before the subcommand: git -C dir commit, git -c a=b push.
+_GIT_OPTIONS = r"""(?:-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+)\s+|--?[\w-]+(?:=(?:"[^"]*"|'[^']*'|\S+))?\s+)*"""
 DEFAULT_WORK_PATTERNS = [
-    r"\bgit\s+(commit|push|merge|reset|checkout)\b",
+    rf"\bgit\s+{_GIT_OPTIONS}(commit|push|merge|reset|checkout)\b",
     r"\bsystemctl\s+(?!.*(status|is-active|list|show|cat))",
     r"\bdocker\s+(run|rm|stop|start|restart|exec|build|compose)\b",
     r"\bapt(-get)?\s+(install|remove|purge)\b",
     r"\b(rm|mv|chmod|chown|tee|crontab)\s",
 ]
-# Claude Code transcripts also record Edit/Write tool calls as structured JSON,
-# not shell commands -- only relevant for that one transcript format.
-CLAUDE_CODE_EXTRA_PATTERNS = [r'"name":"(Edit|Write)"']
-# Claude Code transcripts are raw JSONL, so a newline inside a Bash command is the two
-# characters backslash-n, and the 'n' looked like a letter to [^a-zA-Z] -- `tix` at the start
-# of a line (after a heredoc, say) was invisible and the guard falsely blocked (TI-95).
-TIX_ACTIVITY_PATTERN = r'(^|[^a-zA-Z]|\\[nrt])tix\s+(add|update|note)(\s|"|$)'
+# Claude Code records file edits as tool calls, not shell commands.
+CLAUDE_CODE_EXTRA_PATTERNS = [r'"name":"(Edit|Write|MultiEdit|NotebookEdit)"']
+# For --format lines, which has no structure to go by.
+TIX_ACTIVITY_PATTERN = r'(^|[^a-zA-Z])tix\s+(add|update|note)(\s|"|$)'
+# What a tix command that changed something prints.
+TIX_CONFIRMATION = r"(?m)^(created \S+-\d+|updated \S+|(note|decision) added)\s*$"
+
+# Words that may stand before the command that actually runs.
+_SHELLS = ("bash", "sh", "zsh", "dash")
+_SHELL_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "time"}
+# Commands that run another command, with those of their options that take a value.
+_WRAPPERS = {"sudo": "ughpCDRT", "env": "uC", "nohup": "", "command": "", "exec": "a", "xargs": "IndLPsaE",
+             "nice": "n", "timeout": "ks", "setsid": "", "stdbuf": "ioe"}
+
+
+def _simple_commands(text, depth=0):
+    """Split shell text into its simple commands, each a list of words without quotes. Good enough to
+    tell what runs from what is only mentioned: quoted text, comments and heredoc bodies are not
+    commands; $(...), backticks, sudo/env/xargs and text handed to a shell are looked into."""
+    commands, words, word, quote, stack, heredocs, i = [], [], None, "", [], [], 0
+
+    def end_word():
+        nonlocal word
+        if word is not None:
+            words.append(word)
+            word = None
+
+    def end_command():
+        nonlocal words
+        end_word()
+        if words:
+            commands.append(words)
+        words = []
+
+    while i < len(text):
+        c, two = text[i], text[i:i + 2]
+        if quote == "'":
+            if c == "'":
+                quote = ""
+            else:
+                word += c
+        elif c == "\\":
+            if text[i + 1:i + 2] != "\n":
+                word = (word or "") + text[i + 1:i + 2]
+            i += 1
+        elif two == "$(" or (c == "`" and not (stack and stack[-1][0] == "`")):
+            stack.append((c, words, word, quote))
+            words, word, quote = [], None, ""
+            i += two == "$("
+        elif stack and not quote and c == {"$": ")", "`": "`", "(": ")"}[stack[-1][0]]:
+            end_command()
+            opener, words, word, quote = stack.pop()
+            if opener != "(":
+                word = (word or "") + "$()"
+        elif quote:
+            if c == '"':
+                quote = ""
+            else:
+                word += c
+        elif c in "'\"":
+            quote, word = c, word or ""
+        elif c == "(":
+            end_command()
+            stack.append((c, [], None, ""))
+        elif two == "<<" and text[i:i + 3] != "<<<":
+            m = re.match(r"<<(-?)\s*(['\"]?)([^\s'\"<>|&;()]+)\2", text[i:])
+            end_word()
+            if m:
+                heredocs.append((m[3].lstrip("\\"), bool(m[1]), words))
+                i += m.end() - 1
+            else:
+                i += 1
+        elif c == "\n":
+            end_command()
+            for mark, tabs, reader in heredocs:
+                body = []
+                while i + 1 < len(text):
+                    end = text.find("\n", i + 1)
+                    end = len(text) if end < 0 else end
+                    line, i = text[i + 1:end], end
+                    if (line.lstrip("\t") if tabs else line) == mark:
+                        break
+                    body.append(line)
+                if any(w.rsplit("/", 1)[-1] in (*_SHELLS, "ssh") for w in reader):
+                    commands.append(["bash", "-c", "\n".join(body)])
+            heredocs = []
+        elif c in ";|" or (c == "&" and text[i - 1:i] not in ("<", ">") and text[i + 1:i + 2] != ">"):
+            end_command()
+        elif c.isspace():
+            end_word()
+        elif c == "#" and word is None:
+            end = text.find("\n", i)
+            i = (len(text) if end < 0 else end) - 1
+        else:
+            word = (word or "") + c
+        i += 1
+    end_command()
+    for _, outer, last, _ in reversed(stack):  # unbalanced: keep what was collected
+        words, word = outer, last
+        end_command()
+
+    result = []
+    for words in commands:
+        result += _unwrap(words, depth)
+    return result
+
+
+def _unwrap(words, depth):
+    """Strip what stands before the real command; look into the text given to bash -c, eval and ssh."""
+    def skip_options(words, with_value):
+        while words and words[0].startswith("-") and words[0] != "-":
+            takes_value = len(words[0]) == 2 and words[0][1] in with_value
+            words = words[1 + takes_value:]
+        return words
+
+    while words:
+        name = words[0].rsplit("/", 1)[-1]
+        if name in _SHELL_KEYWORDS or re.match(r"\w+\+?=", words[0]):
+            words = words[1:]
+        elif name in _WRAPPERS:
+            words = skip_options(words[1:], _WRAPPERS[name])
+            if name == "timeout":
+                words = words[1:]
+        else:
+            break
+    if not words:
+        return []
+    inner = None
+    if name in _SHELLS:
+        for i, w in enumerate(words[1:-1], 1):
+            if re.fullmatch(r"-[a-z]*c", w):
+                inner = words[i + 1]
+                break
+    elif name == "eval":
+        inner = " ".join(words[1:])
+    elif name == "ssh":
+        inner = " ".join(skip_options(words[1:], "bcDEeFIiJLlmOopQRSWw")[1:])
+    if inner and depth < 5:
+        return _simple_commands(inner, depth + 1)
+    return [[name, *words[1:]]]
+
+
+def _parse_transcript(window):
+    """(tool calls with their results, whether every line could be read) from Claude Code JSONL. Only the
+    assistant's tool_use blocks and the tool_result blocks answering them count: chat text, file contents
+    and the transcript's own bookkeeping records do not."""
+    calls, results, clean = [], {}, True
+    for line in window.split("\n"):
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+            kind = entry.get("type")
+            blocks = (entry.get("message") or {}).get("content") if kind in ("assistant", "user") else None
+            for b in blocks if isinstance(blocks, list) else ():
+                if kind == "assistant" and b.get("type") == "tool_use":
+                    calls.append((b["id"], b["name"], b["input"]))
+                elif kind == "user" and b.get("type") == "tool_result":
+                    content = b.get("content")
+                    if isinstance(content, list):
+                        content = "\n".join(c.get("text") or "" for c in content)
+                    results[b["tool_use_id"]] = (bool(b.get("is_error")), content or "")
+        except (ValueError, KeyError, TypeError, AttributeError):
+            clean = False
+    return [(name, args, results.get(id_)) for id_, name, args in calls], clean
+
+
+def _is_tix_write(words):
+    return words[0] == "tix" and (words[1:2] in (["add"], ["update"]) or words[1:3] == ["note", "add"])
+
+
+def _recorded_in_tix(commands, args, result):
+    """Did this shell call change a ticket? tix confirms every change, so the confirmation settles it.
+    Without one, a call that failed did not; a call that succeeded did only if its output went
+    somewhere the transcript doesn't show."""
+    if not any(_is_tix_write(w) for w in commands):
+        return False
+    if result is None:
+        return True  # no result recorded (yet): give the benefit of the doubt
+    is_error, output = result
+    if re.search(TIX_CONFIRMATION, output):
+        return True
+    if is_error:
+        return False
+    # quoted text, 2>&1, || and "| tail" leave the output in view; any other pipe, > or $(...) may hide it
+    rest = re.sub(r"""'[^']*'|"[^"$`]*"|2>&1|\|\||\|\s*(tail|head|cat|tee)\b""", "", args["command"])
+    return bool(args.get("run_in_background") or "<persisted-output>" in output or re.search(r"[>|`]|\$\(", rest))
+
+
+def _did_work(name, args, commands, result, patterns, custom):
+    """Did this tool call change something? Built-in patterns look at the commands that ran, a role-conf's
+    own patterns at the whole command text, and both at the tool's name for anything but the shell."""
+    if result is None:
+        return False
+    is_error, output = result
+    if name != "Bash":
+        # values with spaces are prose (a message, a prompt); ids and names are what a pattern can mean
+        args = {k: v for k, v in args.items() if not (isinstance(v, str) and re.search(r"\s", v))}
+        call = json.dumps({"name": name, "input": args if name.startswith("mcp__") else {}},
+                          separators=(",", ":"), ensure_ascii=False)
+        return not is_error and any(re.search(p, call) for p in patterns + custom)
+    # A failed call did nothing, unless it ran several commands: the earlier ones may have worked.
+    if is_error and not (len(commands) > 1 and output.startswith("Exit code")):
+        return False
+    lines = [" ".join(w if re.fullmatch(r"[^\s'\"]+", w) else shlex.quote(w) for w in words) + " " for words in commands]
+    return (any(re.match(p, line) for p in patterns for line in lines)
+            or any(re.search(p, args.get("command") or "") for p in custom))
 
 
 def _guard_checkpoint_path(session):
@@ -1021,11 +1273,16 @@ def _guard_checkpoint_path(session):
         return None
     d = Path.home() / ".tix" / "guard-checkpoints"
     d.mkdir(parents=True, exist_ok=True)
-    return str(d / f"{session}.offset")
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", session)[:100]
+    if name != session:  # keep two odd ids apart
+        name += "-" + hashlib.sha256(session.encode(errors="replace")).hexdigest()[:12]
+    return str(d / f"{name}.offset")
 
 
 def _guard_load_patterns(conf_path, fmt, conf_only=False):
-    """A role-conf EXTENDS the generic defaults by default -- a conf naturally reads as
+    """(built-in patterns that are active, patterns from the conf).
+
+    A role-conf EXTENDS the generic defaults by default -- a conf naturally reads as
     "the extra things my job does that the defaults miss" (that's how the examples in
     examples/role-confs/ are written), so silently dropping the defaults the moment a
     conf is supplied means a role stops being checked for file edits, rm, git commit
@@ -1038,7 +1295,7 @@ def _guard_load_patterns(conf_path, fmt, conf_only=False):
         patterns = patterns + CLAUDE_CODE_EXTRA_PATTERNS
 
     if not conf_path:
-        return patterns
+        return patterns, []
 
     try:
         lines = Path(conf_path).read_text().splitlines()
@@ -1047,16 +1304,26 @@ def _guard_load_patterns(conf_path, fmt, conf_only=False):
         custom = []
 
     if not custom:
-        return patterns
+        return patterns, []
 
     if conf_only:
         click.echo(f"guard check: using {len(custom)} pattern(s) from {conf_path}; "
                     "built-in defaults NOT active (--conf-only)", err=True)
-        return custom
+        return [], custom
 
     click.echo(f"guard check: using {len(custom)} pattern(s) from {conf_path} "
                 f"plus {len(patterns)} built-in default(s)", err=True)
-    return patterns + custom
+    return patterns, custom
+
+
+def _drop_unfinished_line(window, end):
+    """Leave a last line that is still being written for the next check."""
+    head, newline, last = window.rpartition("\n")
+    try:
+        json.loads(last or "{}")
+    except ValueError:
+        return head + newline, end - len(last)
+    return window, end
 
 
 def _guard_check_impl(transcript, fmt, conf, checkpoint, session, conf_only=False):
@@ -1078,6 +1345,8 @@ def _guard_check_impl(transcript, fmt, conf, checkpoint, session, conf_only=Fals
     if offset > len(raw):
         offset = 0
     window, new_offset = raw[offset:], len(raw)
+    if fmt == "claude-code":
+        window, new_offset = _drop_unfinished_line(window, new_offset)
 
     def mark_seen():
         if ckpt_path:
@@ -1086,13 +1355,20 @@ def _guard_check_impl(transcript, fmt, conf, checkpoint, session, conf_only=Fals
             except Exception:
                 pass
 
-    patterns = _guard_load_patterns(conf, fmt, conf_only)
-    did_work = any(re.search(p, window) for p in patterns)
-    if not did_work:
-        mark_seen()
-        return {"decision": "allow", "reason": None}
+    patterns, custom = _guard_load_patterns(conf, fmt, conf_only)
+    if fmt == "claude-code":
+        calls, clean = _parse_transcript(window)
+        calls = [(name, args, _simple_commands(args.get("command") or "") if name == "Bash" else [], result)
+                 for name, args, result in calls]
+        did_work = any(_did_work(*call, patterns, custom) for call in calls)
+        # a line that can't be read may have been the tix call: don't block on half the story
+        recorded = not clean or any(_recorded_in_tix(commands, args, result)
+                                    for name, args, commands, result in calls if name == "Bash")
+    else:
+        did_work = any(re.search(p, window) for p in patterns + custom)
+        recorded = re.search(TIX_ACTIVITY_PATTERN, window)
 
-    if re.search(TIX_ACTIVITY_PATTERN, window):
+    if not did_work or recorded:
         mark_seen()
         return {"decision": "allow", "reason": None}
 
@@ -1124,7 +1400,7 @@ def guard():
 @guard.command("check")
 @click.option("--transcript", default=None, help="path to a transcript file. Required when --format is claude-code.")
 @click.option("--format", "fmt", default="claude-code", type=click.Choice(["claude-code", "lines"]),
-              help="'claude-code' parses a Claude Code session transcript (JSONL) at --transcript. "
+              help="'claude-code' reads the tool calls in a Claude Code session transcript (JSONL) at --transcript. "
                    "'lines' reads plain text from stdin instead -- one action/command per line, for "
                    "any other harness's adapter to produce however it logs its own actions.")
 @click.option("--conf", default=None, help="path to a role-conf file, one regex per line ('#' comments allowed). "
@@ -1194,6 +1470,8 @@ def init_cmd(project_name, key):
     click.echo(f"database: {db_path} ({'created' if not existed else 'already existed'})")
     click.echo(f"tix version: {_tix_version()}")
     click.echo("next: see docs/AGENT_SETUP.md to wire up your agents; run `tix doctor` to verify")
+    click.echo(f"web page: answers only to {', '.join(tixdb.web_hosts())}. To open it under another name "
+               "(a proxy, a VPN name), start it with TIX_WEB_HOSTS=name[:port][,more]")
     if not changed:
         click.echo("already initialised -- nothing changed")
 
@@ -1230,6 +1508,8 @@ def doctor_cmd():
             report(False, "schema", str(e))
         conn.close()
     report(True, "version", _tix_version())
+    report(True, "web hosts", f"{', '.join(tixdb.web_hosts())} -- as set in this shell; to add a name, set "
+                              "TIX_WEB_HOSTS=name[:port][,more] where the web server starts")
     path_tix = shutil.which("tix")
     report(bool(path_tix), "PATH", path_tix or "`tix` not found on PATH")
     raise SystemExit(1 if failed else 0)

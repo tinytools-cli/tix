@@ -95,7 +95,15 @@ short description warns.
 ## `tix rm TID`
 
 Delete a ticket (by ticket key or id). Refused while it still has child tickets, or while other
-tickets are marked as blocked by it.
+tickets are marked as blocked by it. A full record is kept, and the key is never used again.
+
+| Flag | Notes |
+|---|---|
+| `--by TEXT` | **required** unless `$TIX_AGENT` is set: who is deleting it. The web page records `web`. |
+| `--list` | instead of deleting: list deleted tickets, newest first, with when and by whom. `--all` lifts the limit of 50. |
+
+`tix show --deleted TID` prints one deleted ticket with its notes and history. Plain `tix show` on it still
+fails, and says who deleted it.
 
 ## `tix search TEXT`
 

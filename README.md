@@ -18,7 +18,8 @@ pip install .
 ```
 
 This gives you two commands: `tix` (the CLI) and `tix-web` (the optional dashboard, on
-`http://127.0.0.1:8791` by default).
+`http://127.0.0.1:8791` by default). The dashboard answers only to `localhost` names; to open it under another
+one (a proxy, a VPN name), start it with `TIX_WEB_HOSTS=name[:port][,more]`. See [docs/INSTALL.md](docs/INSTALL.md).
 
 For local development, install it editable instead so code changes take effect immediately:
 
@@ -133,6 +134,9 @@ yours is older. Nothing about you or your tickets is sent. `TIX_NO_UPDATE_CHECK=
 Everything is in one SQLite file. When a new version of tix has to change its tables, it first copies the
 file to `tix.db.pre-migration-<date>-<id>` next to the original. To go back, stop everything that uses tix
 and put that copy in place of `tix.db`. Delete the copy once you no longer need it.
+
+`tix rm` takes a ticket off the board but keeps a full record: `tix rm --list` shows what was deleted, when and
+by whom, and `tix show --deleted MY-1` prints one with its notes and history. Its key is never used again.
 
 ## Wiring this into your agents
 

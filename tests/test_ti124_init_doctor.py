@@ -45,10 +45,10 @@ assert run(sb, "init", "--key", "ZZ")[0] != 0
 before = db.read_bytes()
 rc, out, err = run(sb, "doctor")
 lines = out.strip().splitlines()
-assert len(lines) == 4, out
+assert len(lines) == 5, out
 assert lines[0].startswith("OK   database") and lines[1].startswith("OK   schema"), out
-assert lines[2].startswith("OK   version") and lines[3].split(":")[0] in ("OK   PATH", "FAIL PATH"), out
-assert rc == (1 if lines[3].startswith("FAIL") else 0), (rc, out)
+assert lines[2].startswith("OK   version") and lines[3].startswith("OK   web hosts") and lines[4].split(":")[0] in ("OK   PATH", "FAIL PATH"), out
+assert rc == (1 if lines[4].startswith("FAIL") else 0), (rc, out)
 assert db.read_bytes() == before, "doctor modified the DB"
 
 # --version
